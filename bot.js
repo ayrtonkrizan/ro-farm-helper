@@ -26,7 +26,7 @@
     radiusCells: 14,        // só considera monstros até essa distância do personagem
     afterWingMs: 1800,      // espera depois de usar a asa (carregar entidades)
     noTargetGraceMs: 700,   // espera um pouco antes de voar (monstro pode estar spawnando)
-    targetTimeoutMs: 15000, // desiste do alvo se não morrer nesse tempo (preso atrás de parede etc.)
+    targetTimeoutMs: 15000, // desiste do alvo se não morrer nesse tempo (preso atrás de parede etc.) e, no modo andar, usa a asa
     debug: false,
   };
 
@@ -55,6 +55,7 @@
   try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (_) { settings = {}; }
   if ('wingKey' in settings) CONFIG.wingKey = settings.wingKey; // null = sem asa
   if (Number.isFinite(settings.walkBeforeWingMs)) CONFIG.walkBeforeWingMs = settings.walkBeforeWingMs;
+  if (Number.isFinite(settings.targetTimeoutMs)) CONFIG.targetTimeoutMs = settings.targetTimeoutMs;
   if (settings.whenIdle === 'walk' || settings.whenIdle === 'stay') CONFIG.whenIdle = settings.whenIdle;
   if (Array.isArray(settings.targets)) {
     for (const t of settings.targets) if (t && Number.isFinite(t.job)) S.selectedJobs.set(t.job, t);
@@ -63,6 +64,7 @@
     settings.wingKey = CONFIG.wingKey;
     settings.walkBeforeWingMs = CONFIG.walkBeforeWingMs;
     settings.whenIdle = CONFIG.whenIdle;
+    settings.targetTimeoutMs = CONFIG.targetTimeoutMs;
     settings.targets = [...S.selectedJobs.values()];
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
   }
@@ -241,8 +243,17 @@
 
     // alvo atual
     if (S.target && (isDead(S.target) || t - S.targetSince > CONFIG.targetTimeoutMs)) {
-      if (!isDead(S.target)) S.blacklist.set(S.target.GID, t + 30000); // travou: ignora 30s
+      const stuck = !isDead(S.target);
+      if (stuck) S.blacklist.set(S.target.GID, t + 30000); // travou: ignora 30s
       S.target = null;
+      if (stuck && CONFIG.whenIdle === 'walk' && CONFIG.wingKey) {
+        status('preso no mesmo monstro, usando asa de mosca');
+        pressKey(CONFIG.wingKey);
+        S.waitUntil = t + CONFIG.afterWingMs;
+        S.walkStuck = 0; S.walkLastPos = null; S.walkSince = 0; S.noTargetSince = 0;
+        S.blacklist.clear();
+        return;
+      }
     }
 
     if (!S.target) {
@@ -446,6 +457,7 @@
           <label>Sem monstro na tela
             <select id="mode"><option value="walk">Andar e usar a asa</option><option value="stay">Ficar parado (esperar nascer)</option></select></label>
           <label id="wkl">Tecla da asa de mosca<input id="wk" readonly></label>
+          <label>Segundos no mesmo monstro antes de telar<input id="tt" type="number" min="1" max="120" step="1"></label>
           <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
         </div>
         <div class="b"><button class="go" id="go">Começar</button><button class="x" id="close">Fechar</button></div>
@@ -521,6 +533,17 @@
     const ws = root.getElementById('ws');
     wk.value = keyLabel(CONFIG.wingKey);
     ws.value = CONFIG.walkBeforeWingMs / 1000;
+
+    const tt = root.getElementById('tt');
+    tt.value = CONFIG.targetTimeoutMs / 1000;
+    tt.addEventListener('change', () => {
+      let v = parseFloat(tt.value);
+      if (!Number.isFinite(v)) v = 15;
+      v = Math.min(120, Math.max(1, v));
+      tt.value = v;
+      CONFIG.targetTimeoutMs = v * 1000;
+      saveSettings();
+    });
 
     const mode = root.getElementById('mode');
     const applyMode = () => {
