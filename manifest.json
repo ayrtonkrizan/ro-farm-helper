@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "RO Farm Helper",
+  "version": "0.4.1",
+  "description": "Farm de monstros selecionados no roBrowser (uso pessoal).",
+  "content_scripts": [
+    {
+      "matches": ["https://35-198-50-201.sslip.io/*"],
+      "js": ["bot.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    }
+  ]
+}

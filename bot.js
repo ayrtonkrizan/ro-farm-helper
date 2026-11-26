@@ -1,0 +1,567 @@
+/*
+ * RO Farm Helper — roda no "MAIN world" da página do roBrowser.
+ *
+ * Não depende de nomes minificados nem de regex: descobre a lista de
+ * entidades do cliente pela forma dos objetos (GID / objecttype / position),
+ * observando Array.prototype.sort / push.
+ *
+ * Atalhos (configuráveis em CONFIG):
+ *   Ctrl+Shift+1  -> escaneia monstros na tela e abre o painel de seleção
+ *                    (se o bot estiver rodando, para o bot)
+ *   Esc           -> fecha o painel / para o bot
+ */
+(() => {
+  if (window.__ROFARM__) return;
+
+  // ---------------------------------------------------------------- config
+  const CONFIG = {
+    scanKey: { code: 'Digit1', ctrl: true, shift: true, alt: false, meta: false },
+    whenIdle: 'walk',       // sem alvo: 'walk' (anda pelo mapa) ou 'wing' (asa de mosca)
+    wingKey: { key: 't', code: 'KeyT', keyCode: 84 }, // atalho da asa de mosca (null = sem asa)
+    walkBeforeWingMs: 5000, // anda esse tempo sem alvo e então usa a asa
+    walkEveryMs: 1400,      // intervalo entre cliques de andar
+    walkStuckChanges: 2,    // muda de direção depois de N cliques sem sair do lugar
+    tickMs: 350,            // intervalo do loop do bot
+    reclickMs: 900,         // re-clica no alvo a cada X ms (cobre ataque não contínuo)
+    radiusCells: 14,        // só considera monstros até essa distância do personagem
+    afterWingMs: 1800,      // espera depois de usar a asa (carregar entidades)
+    noTargetGraceMs: 700,   // espera um pouco antes de voar (monstro pode estar spawnando)
+    targetTimeoutMs: 15000, // desiste do alvo se não morrer nesse tempo (preso atrás de parede etc.)
+    debug: false,
+  };
+
+  // ---------------------------------------------------------------- state
+  const S = {
+    list: null,            // array de entidades do roBrowser
+    selectedJobs: new Set(),
+    running: false,
+    target: null,
+    targetSince: 0,
+    lastClick: 0,
+    noTargetSince: 0,
+    waitUntil: 0,
+    timer: null,
+    blacklist: new Map(), // GID -> até quando ignorar
+    lastWalk: 0,
+    walkDir: Math.random() * Math.PI * 2,
+    walkLastPos: null,
+    walkStuck: 0,
+    walkSince: 0,          // quando começou a andar sem alvo (0 = não está andando)
+  };
+
+  // ------------------------------------------------------------ configurações
+  const SETTINGS_KEY = 'rofarm.settings';
+  let settings = {};
+  try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (_) { settings = {}; }
+  if ('wingKey' in settings) CONFIG.wingKey = settings.wingKey; // null = sem asa
+  if (Number.isFinite(settings.walkBeforeWingMs)) CONFIG.walkBeforeWingMs = settings.walkBeforeWingMs;
+  function saveSettings() {
+    settings.wingKey = CONFIG.wingKey;
+    settings.walkBeforeWingMs = CONFIG.walkBeforeWingMs;
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
+  }
+
+  // --------------------------------------------- descoberta das entidades
+  const looksLikeEntity = (o) =>
+    o && typeof o === 'object' &&
+    o.GID !== undefined && o.objecttype !== undefined && o.position && o.position.length >= 2;
+
+  // O roBrowser ordena a lista real de entidades a cada frame (por profundidade).
+  // Cópias temporárias também passam por sort, mas só uma vez. Então a lista
+  // certa é a que é ordenada repetidamente.
+  const sortCount = new WeakMap();
+  let listLastSort = 0;
+  const ADOPT_AFTER = 5;
+
+  const origSort = Array.prototype.sort;
+  Array.prototype.sort = function (...args) {
+    if (this === S.list) {
+      listLastSort = performance.now();
+    } else if (this.length && looksLikeEntity(this[0])) {
+      const n = (sortCount.get(this) || 0) + 1;
+      sortCount.set(this, n);
+      // adota se for ordenada várias vezes e a lista atual parou de ser usada
+      if (n >= ADOPT_AFTER && (!S.list || performance.now() - listLastSort > 1000)) {
+        S.list = this;
+        listLastSort = performance.now();
+        log('lista de entidades encontrada:', this.length);
+      }
+    }
+    return origSort.apply(this, args);
+  };
+
+  // ---------------------------------------------------------------- helpers
+  const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
+  const now = () => performance.now();
+
+  const TYPE = (ent, name, fallback) => {
+    const c = ent && ent.constructor;
+    return c && typeof c[name] === 'number' ? c[name] : fallback;
+  };
+  const isMob = (e) => e.objecttype === TYPE(e, 'TYPE_MOB', 5);
+  const isPC = (e) => e.objecttype === TYPE(e, 'TYPE_PC', 0);
+
+  const isDead = (e) => {
+    if (!S.list || !S.list.includes(e)) return true;
+    if (e.remove_tick) return true;
+    if (typeof e.isDead === 'function') { try { if (e.isDead()) return true; } catch (_) {} }
+    const A = e.ACTION || (e.constructor && e.constructor.ACTION);
+    if (A && A.DIE !== undefined && e.action === A.DIE) return true;
+    if (e.life && typeof e.life.hp === 'number' && e.life.hp_max > 0 && e.life.hp <= 0) return true;
+    return false;
+  };
+
+  const entName = (e) =>
+    (e.display && (e.display.name || e.display.fullname)) || e.name || `job ${e.job}`;
+
+  const gameCanvas = () => {
+    let best = null;
+    for (const c of document.querySelectorAll('canvas')) {
+      if (!best || c.width * c.height > best.width * best.height) best = c;
+    }
+    return best;
+  };
+
+  // retângulo do sprite na tela, em coordenadas de cliente (CSS px)
+  function screenRect(e) {
+    const r = e.boundingRect;
+    if (!r) return null;
+    let x1, y1, x2, y2;
+    if ('x1' in r) ({ x1, y1, x2, y2 } = r);
+    else if ('x' in r && 'w' in r) { x1 = r.x; y1 = r.y; x2 = r.x + r.w; y2 = r.y + r.h; }
+    else return null;
+    if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) return null;
+    const cv = gameCanvas();
+    if (!cv) return null;
+    const cr = cv.getBoundingClientRect();
+    // o roBrowser guarda em CSS px relativos ao canvas
+    return { x1: cr.left + x1, y1: cr.top + y1, x2: cr.left + x2, y2: cr.top + y2 };
+  }
+
+  // personagem = PC mais perto do centro da tela (a câmera segue o player)
+  function findPlayer() {
+    if (!S.list) return null;
+    const cv = gameCanvas();
+    const cr = cv && cv.getBoundingClientRect();
+    let best = null, bestD = Infinity, pcs = 0;
+    for (const e of S.list) {
+      if (!isPC(e)) continue;
+      pcs++;
+      const r = screenRect(e);
+      if (!r || !cr) { if (!best) best = e; continue; }
+      const cx = (r.x1 + r.x2) / 2 - (cr.left + cr.width / 2);
+      const cy = (r.y1 + r.y2) / 2 - (cr.top + cr.height / 2);
+      const d = cx * cx + cy * cy;
+      if (d < bestD) { bestD = d; best = e; }
+    }
+    return best;
+  }
+
+  const cellDist = (a, b) =>
+    Math.max(Math.abs(a.position[0] - b.position[0]), Math.abs(a.position[1] - b.position[1]));
+
+  // ------------------------------------------------------- input sintético
+  function mouse(type, x, y, target) {
+    const ev = new MouseEvent(type, {
+      bubbles: true, cancelable: true, view: window,
+      clientX: x, clientY: y, screenX: x, screenY: y,
+      button: 0, buttons: type === 'mouseup' ? 0 : 1,
+    });
+    target.dispatchEvent(ev);
+  }
+
+  async function clickAt(x, y) {
+    const cv = gameCanvas();
+    const el = document.elementFromPoint(x, y);
+    if (!cv || (el !== cv && !cv.contains(el))) return false; // tem janela de UI por cima
+    mouse('mousemove', x, y, cv);
+    // o roBrowser faz o "picking" no próximo frame; espera 2 frames
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    mouse('mousedown', x, y, cv);
+    mouse('mouseup', x, y, cv);
+    return true;
+  }
+
+  async function attack(e) {
+    const r = screenRect(e);
+    if (r) {
+      // mira no meio-baixo do sprite (corpo, não a cabeça/nome)
+      const x = (r.x1 + r.x2) / 2, y = r.y1 + (r.y2 - r.y1) * 0.65;
+      if (await clickAt(x, y)) return true;
+    }
+    // fallback: método do próprio objeto, se existir
+    if (typeof e.onMouseDown === 'function') {
+      try { e.onMouseDown(); if (typeof e.onMouseUp === 'function') e.onMouseUp(); return true; }
+      catch (err) { log('onMouseDown falhou', err); }
+    }
+    return false;
+  }
+
+  // O roBrowser só aceita o atalho se o evento for disparado em document.body,
+  // e o construtor KeyboardEvent ignora keyCode/which (definidos à mão).
+  function pressKey(k) {
+    if (!k) return;
+    const ae = document.activeElement;
+    if (ae && /INPUT|TEXTAREA/.test(ae.tagName)) ae.blur();
+    for (const type of ['keydown', 'keyup']) {
+      const ev = new KeyboardEvent(type, { key: k.key, code: k.code, bubbles: true, cancelable: true, composed: true, view: window });
+      Object.defineProperty(ev, 'keyCode', { get: () => k.keyCode });
+      Object.defineProperty(ev, 'which', { get: () => k.keyCode });
+      document.body.dispatchEvent(ev);
+    }
+  }
+
+  // --------------------------------------------------------------- bot loop
+  function candidates() {
+    const me = findPlayer();
+    const t = now();
+    const out = [];
+    for (const e of S.list || []) {
+      if (!isMob(e) || !S.selectedJobs.has(e.job) || isDead(e)) continue;
+      const bl = S.blacklist.get(e.GID);
+      if (bl && bl > t) continue;
+      const d = me ? cellDist(me, e) : 0;
+      if (d > CONFIG.radiusCells) continue;
+      out.push({ e, d });
+    }
+    out.sort((a, b) => a.d - b.d);
+    return out.map((o) => o.e);
+  }
+
+  async function tick() {
+    if (!S.running) return;
+    const t = now();
+    if (t < S.waitUntil) return;
+
+    // alvo atual
+    if (S.target && (isDead(S.target) || t - S.targetSince > CONFIG.targetTimeoutMs)) {
+      if (!isDead(S.target)) S.blacklist.set(S.target.GID, t + 30000); // travou: ignora 30s
+      S.target = null;
+    }
+
+    if (!S.target) {
+      const next = candidates()[0];
+      if (next) {
+        S.target = next; S.targetSince = t; S.lastClick = 0; S.noTargetSince = 0; S.walkSince = 0;
+        status(`atacando ${entName(next)}`);
+      }
+    }
+
+    if (S.target) {
+      if (t - S.lastClick > CONFIG.reclickMs) {
+        S.lastClick = t;
+        const ok = await attack(S.target);
+        if (!ok) { S.blacklist.set(S.target.GID, t + 10000); S.target = null; }
+      }
+      return;
+    }
+
+    // nenhum alvo por perto
+    if (!S.noTargetSince) { S.noTargetSince = t; return; }
+    if (t - S.noTargetSince < CONFIG.noTargetGraceMs) return;
+
+    if (CONFIG.whenIdle === 'walk') {
+      if (!S.walkSince) S.walkSince = t;
+      if (CONFIG.wingKey && t - S.walkSince > CONFIG.walkBeforeWingMs) {
+        status('andou o bastante, usando asa de mosca');
+        pressKey(CONFIG.wingKey);
+        S.waitUntil = t + CONFIG.afterWingMs;
+        S.walkStuck = 0; S.walkLastPos = null; S.walkSince = 0; S.noTargetSince = 0;
+        S.blacklist.clear();
+        return;
+      }
+      if (t - S.lastWalk >= CONFIG.walkEveryMs) {
+        S.lastWalk = t;
+        status('sem alvo, andando');
+        await walkStep();
+      }
+      return;
+    }
+
+    if (CONFIG.wingKey) {
+      status('sem alvo, usando asa de mosca');
+      pressKey(CONFIG.wingKey);
+      S.noTargetSince = 0;
+      S.blacklist.clear();
+      S.waitUntil = t + CONFIG.afterWingMs;
+    }
+  }
+
+  // clica no chão a uma certa distância do personagem, mantendo a direção;
+  // se não saiu do lugar (parede/água), gira para outra direção
+  async function walkStep() {
+    const me = findPlayer();
+    const cv = gameCanvas();
+    if (!me || !cv) return;
+    const pos = [me.position[0] | 0, me.position[1] | 0];
+    if (S.walkLastPos && Math.abs(pos[0] - S.walkLastPos[0]) + Math.abs(pos[1] - S.walkLastPos[1]) < 2) {
+      if (++S.walkStuck >= CONFIG.walkStuckChanges) {
+        S.walkDir += Math.PI / 2 + Math.random() * Math.PI; // vira entre 90° e 270°
+        S.walkStuck = 0;
+      }
+    } else {
+      S.walkStuck = 0;
+      S.walkDir += (Math.random() - 0.5) * 0.6; // leve variação para não andar em linha reta
+    }
+    S.walkLastPos = pos;
+
+    const cr = cv.getBoundingClientRect();
+    const r = screenRect(me);
+    const cx = r ? (r.x1 + r.x2) / 2 : cr.left + cr.width / 2;
+    const cy = r ? (r.y1 + r.y2) / 2 : cr.top + cr.height / 2;
+    const margin = 60;
+    // tenta algumas direções até achar um ponto livre (sem janela da UI por cima)
+    for (let i = 0; i < 6; i++) {
+      const dir = S.walkDir + i * (Math.PI / 3);
+      const dist = Math.min(cr.width, cr.height) * (0.28 + Math.random() * 0.1);
+      const x = Math.min(cr.right - margin, Math.max(cr.left + margin, cx + Math.cos(dir) * dist));
+      const y = Math.min(cr.bottom - margin, Math.max(cr.top + margin, cy + Math.sin(dir) * dist));
+      if (await clickAt(x, y)) { S.walkDir = dir; return; }
+    }
+  }
+
+  function start() {
+    if (!S.selectedJobs.size) return;
+    S.running = true; S.target = null; S.noTargetSince = 0; S.walkSince = 0; S.blacklist.clear();
+    clearInterval(S.timer);
+    S.timer = setInterval(() => { tick().catch((e) => console.error('[ROFarm]', e)); }, CONFIG.tickMs);
+    status('rodando');
+  }
+
+  function stop() {
+    S.running = false; S.target = null;
+    clearInterval(S.timer); S.timer = null;
+    status('parado');
+  }
+
+  // ------------------------------------------------------- captura do sprite
+  // O canvas WebGL normalmente é limpo depois de desenhar, então tenta copiar
+  // dentro de alguns frames e fica com a primeira imagem que não estiver vazia.
+  function grabSprites(ents) {
+    return new Promise((resolve) => {
+      const results = new Map();
+      let frames = 0;
+      const step = () => {
+        const cv = gameCanvas();
+        if (cv) {
+          const cr = cv.getBoundingClientRect();
+          const sx = cv.width / cr.width, sy = cv.height / cr.height;
+          for (const e of ents) {
+            if (results.has(e.job)) continue;
+            const r = screenRect(e);
+            if (!r) continue;
+            const w = Math.max(8, (r.x2 - r.x1) * sx), h = Math.max(8, (r.y2 - r.y1) * sy);
+            const out = document.createElement('canvas');
+            out.width = Math.round(w); out.height = Math.round(h);
+            const ctx = out.getContext('2d');
+            try {
+              ctx.drawImage(cv, (r.x1 - cr.left) * sx, (r.y1 - cr.top) * sy, w, h, 0, 0, w, h);
+              const px = ctx.getImageData(0, 0, out.width, out.height).data;
+              let filled = 0;
+              for (let i = 3; i < px.length; i += 16) if (px[i] > 0) filled++;
+              if (filled > 4) results.set(e.job, out.toDataURL());
+            } catch (_) { /* canvas tainted ou vazio */ }
+          }
+        }
+        if (++frames < 8 && results.size < new Set(ents.map((e) => e.job)).size) requestAnimationFrame(step);
+        else resolve(results);
+      };
+      requestAnimationFrame(() => requestAnimationFrame(step));
+    });
+  }
+
+  // ------------------------------------------------------------------ painel
+  let host, root;
+  function ensurePanel() {
+    if (host) return;
+    host = document.createElement('div');
+    host.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;';
+    root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>
+        :host{all:initial}
+        .p{font:13px system-ui,sans-serif;color:#eee;background:rgba(20,22,28,.94);border:1px solid #444;
+           border-radius:10px;padding:10px;width:300px;max-height:70vh;overflow:auto;box-shadow:0 6px 24px rgba(0,0,0,.5)}
+        h3{margin:0 0 8px;font-size:14px;cursor:move;user-select:none;touch-action:none}
+        h3 small{font-weight:400;font-size:10px;color:#888;margin-left:6px}
+        .cfg{margin-top:10px;border-top:1px solid #333;padding-top:8px;display:grid;gap:6px}
+        .cfg label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+        .cfg input{width:90px;box-sizing:border-box;padding:4px 6px;border-radius:6px;border:1px solid #555;background:#1b1e25;color:#eee;font:inherit;text-align:center}
+        .cfg input[readonly]{cursor:pointer}
+        .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+        .m{border:2px solid #333;border-radius:8px;padding:4px;text-align:center;cursor:pointer;background:#1b1e25}
+        .m.on{border-color:#4caf50;background:#1f2e22}
+        .m img{max-width:72px;max-height:72px;image-rendering:pixelated;display:block;margin:0 auto 2px}
+        .ph{height:48px;display:flex;align-items:center;justify-content:center;color:#888;font-size:11px}
+        .n{font-size:11px;line-height:1.2;word-break:break-word}
+        .c{font-size:10px;color:#999}
+        .b{display:flex;gap:6px;margin-top:10px}
+        button{flex:1;padding:6px;border-radius:6px;border:0;cursor:pointer;font-weight:600}
+        .go{background:#4caf50;color:#fff}.x{background:#555;color:#fff}
+        .s{margin-top:8px;font-size:11px;color:#aaa}
+        .e{color:#f88}
+      </style>
+      <div class="p"><h3 id="drag">RO Farm<small>arraste para mover</small></h3><div id="body"></div>
+        <div class="cfg" id="cfg">
+          <label>Tecla da asa de mosca<input id="wk" readonly></label>
+          <label>Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
+        </div>
+        <div class="b"><button class="go" id="go">Começar</button><button class="x" id="close">Fechar</button></div>
+        <div class="s" id="st">parado</div></div>`;
+    root.getElementById('close').onclick = () => { stop(); host.remove(); host = null; };
+    root.getElementById('go').onclick = () => {
+      if (S.running) { stop(); return; }
+      start();
+    };
+    setupConfigUI();
+    setupDrag();
+    (document.body || document.documentElement).appendChild(host);
+  }
+
+  const keyLabel = (k) => (!k ? '(sem asa)' : k.key.length === 1 ? k.key.toUpperCase() : k.key);
+
+  function setupConfigUI() {
+    const cfg = root.getElementById('cfg');
+    // o jogo não pode receber as teclas digitadas aqui
+    for (const t of ['keydown', 'keyup', 'keypress']) cfg.addEventListener(t, (ev) => ev.stopPropagation());
+
+    const wk = root.getElementById('wk');
+    const ws = root.getElementById('ws');
+    wk.value = keyLabel(CONFIG.wingKey);
+    ws.value = CONFIG.walkBeforeWingMs / 1000;
+
+    wk.addEventListener('focus', () => { wk.value = 'aperte...'; });
+    wk.addEventListener('blur', () => { wk.value = keyLabel(CONFIG.wingKey); });
+    wk.addEventListener('keydown', (ev) => {
+      ev.preventDefault(); ev.stopPropagation();
+      if (['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) return;
+      if (ev.key === 'Escape') { wk.blur(); return; }
+      if (ev.key === 'Backspace' || ev.key === 'Delete') CONFIG.wingKey = null;
+      else CONFIG.wingKey = { key: ev.key, code: ev.code, keyCode: ev.keyCode };
+      saveSettings();
+      wk.blur();
+    });
+
+    ws.addEventListener('change', () => {
+      let v = parseFloat(ws.value);
+      if (!Number.isFinite(v)) v = 5;
+      v = Math.min(60, Math.max(1, v));
+      ws.value = v;
+      CONFIG.walkBeforeWingMs = v * 1000;
+      saveSettings();
+    });
+  }
+
+  function clampPos(x, y) {
+    const w = host.offsetWidth || 300, h = host.offsetHeight || 100;
+    return [
+      Math.min(Math.max(0, x), Math.max(0, window.innerWidth - w)),
+      Math.min(Math.max(0, y), Math.max(0, window.innerHeight - 40)),
+    ];
+  }
+  function moveTo(x, y) {
+    [x, y] = clampPos(x, y);
+    host.style.right = 'auto';
+    host.style.left = x + 'px';
+    host.style.top = y + 'px';
+    return [x, y];
+  }
+
+  function setupDrag() {
+    const h3 = root.getElementById('drag');
+    let off = null;
+    h3.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      const r = host.getBoundingClientRect();
+      off = [ev.clientX - r.left, ev.clientY - r.top];
+      h3.setPointerCapture(ev.pointerId);
+      ev.preventDefault();
+    });
+    h3.addEventListener('pointermove', (ev) => {
+      if (off) moveTo(ev.clientX - off[0], ev.clientY - off[1]);
+    });
+    const end = (ev) => {
+      if (!off) return;
+      off = null;
+      try { h3.releasePointerCapture(ev.pointerId); } catch (_) {}
+      const r = host.getBoundingClientRect();
+      settings.pos = { left: r.left, top: r.top };
+      saveSettings();
+    };
+    h3.addEventListener('pointerup', end);
+    h3.addEventListener('pointercancel', end);
+
+    const p = settings.pos;
+    if (p && Number.isFinite(p.left) && Number.isFinite(p.top)) {
+      (document.body || document.documentElement).appendChild(host); // precisa de tamanho para limitar
+      moveTo(p.left, p.top);
+    }
+  }
+
+  function status(msg) {
+    log(msg);
+    if (!root) return;
+    root.getElementById('st').textContent = msg;
+    root.getElementById('go').textContent = S.running ? 'Parar' : 'Começar';
+  }
+
+  async function scanAndShow() {
+    ensurePanel();
+    if (!host.isConnected) (document.body || document.documentElement).appendChild(host);
+    const body = root.getElementById('body');
+    if (!S.list) {
+      body.innerHTML = '<div class="e">Lista de entidades ainda não encontrada. Entre no mapa e tente de novo.</div>';
+      return;
+    }
+    const mobs = S.list.filter((e) => isMob(e) && !isDead(e));
+    if (!mobs.length) { body.innerHTML = '<div class="e">Nenhum monstro na tela.</div>'; return; }
+
+    const byJob = new Map();
+    for (const e of mobs) {
+      const g = byJob.get(e.job) || { job: e.job, name: entName(e), ents: [] };
+      g.ents.push(e); byJob.set(e.job, g);
+    }
+    body.innerHTML = '<div class="c">capturando sprites…</div>';
+    const sprites = await grabSprites(mobs);
+
+    const grid = document.createElement('div'); grid.className = 'g';
+    for (const g of byJob.values()) {
+      const card = document.createElement('div');
+      card.className = 'm' + (S.selectedJobs.has(g.job) ? ' on' : '');
+      const img = sprites.get(g.job);
+      card.innerHTML = (img ? `<img src="${img}">` : '<div class="ph">sem imagem</div>') +
+        `<div class="n"></div><div class="c">id ${g.job} · ${g.ents.length}x</div>`;
+      card.querySelector('.n').textContent = g.name;
+      card.onclick = () => {
+        if (S.selectedJobs.has(g.job)) S.selectedJobs.delete(g.job); else S.selectedJobs.add(g.job);
+        card.classList.toggle('on');
+      };
+      grid.appendChild(card);
+    }
+    body.replaceChildren(grid);
+    status(S.running ? 'rodando' : 'selecione os monstros e clique em Começar');
+  }
+
+  // ---------------------------------------------------------------- atalhos
+  window.addEventListener('keydown', (ev) => {
+    const k = CONFIG.scanKey;
+    if (ev.isTrusted && ev.code === k.code && ev.ctrlKey === k.ctrl && ev.shiftKey === k.shift &&
+        ev.altKey === k.alt && ev.metaKey === k.meta) {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if (S.running) stop(); else scanAndShow();
+    } else if (ev.isTrusted && ev.key === 'Escape' && !(host && ev.composedPath().includes(host)) && (S.running || (host && host.isConnected))) {
+      stop();
+    }
+  }, true);
+
+  // ------------------------------------------------- debug no console (F12)
+  window.__ROFARM__ = {
+    S, CONFIG, start, stop, scan: scanAndShow,
+    // ROFarm.inspect() mostra os campos de um monstro para ajustar o script
+    inspect() {
+      const e = (S.list || []).find(isMob);
+      return e ? { keys: Object.keys(e), proto: Object.getOwnPropertyNames(Object.getPrototypeOf(e)),
+        boundingRect: e.boundingRect, job: e.job, name: entName(e), objecttype: e.objecttype } : 'sem monstro';
+    },
+  };
+})();
