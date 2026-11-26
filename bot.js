@@ -396,7 +396,13 @@
         [hidden]{display:none!important}
         .p{font:13px system-ui,sans-serif;color:#eee;background:rgba(20,22,28,.94);border:1px solid #444;
            border-radius:10px;padding:10px;width:320px;max-height:92vh;overflow:auto;box-shadow:0 6px 24px rgba(0,0,0,.5)}
-        h3{margin:0 0 8px;font-size:14px;cursor:move;user-select:none;touch-action:none}
+        h3{margin:0 0 8px;font-size:14px;cursor:move;user-select:none;touch-action:none;display:flex;align-items:center}
+        h3 small{flex:1}
+        h3 button{flex:0 0 auto;width:24px;height:22px;padding:0;background:#555;color:#fff;line-height:1}
+        .p.min{width:200px}
+        .p.min h3{margin-bottom:0}
+        .p.min .full{display:none}
+        .p.min .s{margin-top:6px}
         h3 small{font-weight:400;font-size:10px;color:#888;margin-left:6px}
         .t{font-size:11px;font-weight:700;color:#9ab;margin:8px 0 4px;text-transform:uppercase;letter-spacing:.04em}
         .l{max-height:150px;overflow:auto;display:grid;gap:4px}
@@ -426,7 +432,8 @@
         .s{margin-top:8px;font-size:11px;color:#aaa}
         .e{color:#f88}
       </style>
-      <div class="p"><h3 id="drag">RO Farm<small>arraste para mover</small></h3>
+      <div class="p"><h3 id="drag">RO Farm<small>arraste para mover</small><button id="min" title="minimizar">–</button></h3>
+        <div class="full">
         <div class="t">Lista de alvos</div>
         <div class="l" id="list"></div>
         <div class="b"><button class="x" id="scan">Ver monstros na visão</button><button class="x" id="clear">Limpar lista</button></div>
@@ -442,6 +449,7 @@
           <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
         </div>
         <div class="b"><button class="go" id="go">Começar</button><button class="x" id="close">Fechar</button></div>
+        </div>
         <div class="s" id="st">parado</div></div>`;
     root.getElementById('close').onclick = () => { stop(); host.remove(); host = null; };
     root.getElementById('go').onclick = () => {
@@ -452,6 +460,15 @@
     root.getElementById('cancel').onclick = () => { scanState = null; root.getElementById('scanbox').hidden = true; };
     root.getElementById('clear').onclick = () => { S.selectedJobs.clear(); saveSettings(); renderList(); if (S.running) stop(); };
     root.getElementById('add').onclick = addPending;
+    const minBtn = root.getElementById('min');
+    const applyMin = () => {
+      root.querySelector('.p').classList.toggle('min', !!settings.min);
+      minBtn.textContent = settings.min ? '+' : '–';
+      minBtn.title = settings.min ? 'expandir' : 'minimizar';
+    };
+    minBtn.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    minBtn.onclick = () => { settings.min = !settings.min; saveSettings(); applyMin(); };
+    applyMin();
     setupConfigUI();
     setupDrag();
     renderList();
