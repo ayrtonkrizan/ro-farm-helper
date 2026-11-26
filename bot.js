@@ -16,7 +16,7 @@
   // ---------------------------------------------------------------- config
   const CONFIG = {
     scanKey: { code: 'Digit1', ctrl: true, shift: true, alt: false, meta: false },
-    whenIdle: 'walk',       // sem alvo: 'walk' (anda pelo mapa) ou 'wing' (asa de mosca)
+    whenIdle: 'walk',       // sem alvo: 'walk' (anda e usa a asa), 'stay' (fica parado esperando nascer) ou 'wing'
     wingKey: { key: 't', code: 'KeyT', keyCode: 84 }, // atalho da asa de mosca (null = sem asa)
     walkBeforeWingMs: 5000, // anda esse tempo sem alvo e então usa a asa
     walkEveryMs: 1400,      // intervalo entre cliques de andar
@@ -33,7 +33,7 @@
   // ---------------------------------------------------------------- state
   const S = {
     list: null,            // array de entidades do roBrowser
-    selectedJobs: new Set(),
+    selectedJobs: new Map(), // job -> { job, name, img }
     running: false,
     target: null,
     targetSince: 0,
@@ -55,9 +55,15 @@
   try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (_) { settings = {}; }
   if ('wingKey' in settings) CONFIG.wingKey = settings.wingKey; // null = sem asa
   if (Number.isFinite(settings.walkBeforeWingMs)) CONFIG.walkBeforeWingMs = settings.walkBeforeWingMs;
+  if (settings.whenIdle === 'walk' || settings.whenIdle === 'stay') CONFIG.whenIdle = settings.whenIdle;
+  if (Array.isArray(settings.targets)) {
+    for (const t of settings.targets) if (t && Number.isFinite(t.job)) S.selectedJobs.set(t.job, t);
+  }
   function saveSettings() {
     settings.wingKey = CONFIG.wingKey;
     settings.walkBeforeWingMs = CONFIG.walkBeforeWingMs;
+    settings.whenIdle = CONFIG.whenIdle;
+    settings.targets = [...S.selectedJobs.values()];
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
   }
 
@@ -260,6 +266,11 @@
     if (!S.noTargetSince) { S.noTargetSince = t; return; }
     if (t - S.noTargetSince < CONFIG.noTargetGraceMs) return;
 
+    if (CONFIG.whenIdle === 'stay') {
+      status('aguardando monstros nascerem');
+      return;
+    }
+
     if (CONFIG.whenIdle === 'walk') {
       if (!S.walkSince) S.walkSince = t;
       if (CONFIG.wingKey && t - S.walkSince > CONFIG.walkBeforeWingMs) {
@@ -321,7 +332,7 @@
   }
 
   function start() {
-    if (!S.selectedJobs.size) return;
+    if (!S.selectedJobs.size) { status('lista vazia: adicione monstros primeiro'); return; }
     S.running = true; S.target = null; S.noTargetSince = 0; S.walkSince = 0; S.blacklist.clear();
     clearInterval(S.timer);
     S.timer = setInterval(() => { tick().catch((e) => console.error('[ROFarm]', e)); }, CONFIG.tickMs);
@@ -372,6 +383,8 @@
 
   // ------------------------------------------------------------------ painel
   let host, root;
+  let scanState = null; // { groups: Map(job -> {job,name,ents}), sprites, pending: Set }
+
   function ensurePanel() {
     if (host) return;
     host = document.createElement('div');
@@ -380,31 +393,53 @@
     root.innerHTML = `
       <style>
         :host{all:initial}
+        [hidden]{display:none!important}
         .p{font:13px system-ui,sans-serif;color:#eee;background:rgba(20,22,28,.94);border:1px solid #444;
-           border-radius:10px;padding:10px;width:300px;max-height:70vh;overflow:auto;box-shadow:0 6px 24px rgba(0,0,0,.5)}
+           border-radius:10px;padding:10px;width:320px;max-height:92vh;overflow:auto;box-shadow:0 6px 24px rgba(0,0,0,.5)}
         h3{margin:0 0 8px;font-size:14px;cursor:move;user-select:none;touch-action:none}
         h3 small{font-weight:400;font-size:10px;color:#888;margin-left:6px}
-        .cfg{margin-top:10px;border-top:1px solid #333;padding-top:8px;display:grid;gap:6px}
-        .cfg label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
-        .cfg input{width:90px;box-sizing:border-box;padding:4px 6px;border-radius:6px;border:1px solid #555;background:#1b1e25;color:#eee;font:inherit;text-align:center}
-        .cfg input[readonly]{cursor:pointer}
-        .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+        .t{font-size:11px;font-weight:700;color:#9ab;margin:8px 0 4px;text-transform:uppercase;letter-spacing:.04em}
+        .l{max-height:150px;overflow:auto;display:grid;gap:4px}
+        .it{display:flex;align-items:center;gap:6px;background:#1b1e25;border:1px solid #333;border-radius:6px;padding:3px 6px}
+        .it img{width:28px;height:28px;object-fit:contain;image-rendering:pixelated}
+        .it .nm{flex:1;font-size:12px;line-height:1.2;word-break:break-word}
+        .it .nm small{display:block;color:#999;font-size:10px}
+        .it button{flex:0 0 auto;width:22px;height:22px;padding:0;background:#6a2a2a;color:#fff}
+        .empty{color:#888;font-size:12px;padding:4px 2px}
+        .g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;max-height:240px;overflow:auto}
         .m{border:2px solid #333;border-radius:8px;padding:4px;text-align:center;cursor:pointer;background:#1b1e25}
         .m.on{border-color:#4caf50;background:#1f2e22}
+        .m.in{opacity:.5}
         .m img{max-width:72px;max-height:72px;image-rendering:pixelated;display:block;margin:0 auto 2px}
         .ph{height:48px;display:flex;align-items:center;justify-content:center;color:#888;font-size:11px}
         .n{font-size:11px;line-height:1.2;word-break:break-word}
         .c{font-size:10px;color:#999}
-        .b{display:flex;gap:6px;margin-top:10px}
+        .cfg{margin-top:10px;border-top:1px solid #333;padding-top:8px;display:grid;gap:6px}
+        .cfg label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+        .cfg label.dis{opacity:.4}
+        .cfg input,.cfg select{width:150px;box-sizing:border-box;padding:4px 6px;border-radius:6px;border:1px solid #555;background:#1b1e25;color:#eee;font:inherit}
+        .cfg input{text-align:center}
+        .cfg input[readonly]{cursor:pointer}
+        .b{display:flex;gap:6px;margin-top:8px}
         button{flex:1;padding:6px;border-radius:6px;border:0;cursor:pointer;font-weight:600}
         .go{background:#4caf50;color:#fff}.x{background:#555;color:#fff}
         .s{margin-top:8px;font-size:11px;color:#aaa}
         .e{color:#f88}
       </style>
-      <div class="p"><h3 id="drag">RO Farm<small>arraste para mover</small></h3><div id="body"></div>
+      <div class="p"><h3 id="drag">RO Farm<small>arraste para mover</small></h3>
+        <div class="t">Lista de alvos</div>
+        <div class="l" id="list"></div>
+        <div class="b"><button class="x" id="scan">Ver monstros na visão</button><button class="x" id="clear">Limpar lista</button></div>
+        <div id="scanbox" hidden>
+          <div class="t">Na visão — clique para selecionar</div>
+          <div id="body"></div>
+          <div class="b"><button class="go" id="add">Adicionar à lista</button><button class="x" id="cancel">Cancelar</button></div>
+        </div>
         <div class="cfg" id="cfg">
-          <label>Tecla da asa de mosca<input id="wk" readonly></label>
-          <label>Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
+          <label>Sem monstro na tela
+            <select id="mode"><option value="walk">Andar e usar a asa</option><option value="stay">Ficar parado (esperar nascer)</option></select></label>
+          <label id="wkl">Tecla da asa de mosca<input id="wk" readonly></label>
+          <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
         </div>
         <div class="b"><button class="go" id="go">Começar</button><button class="x" id="close">Fechar</button></div>
         <div class="s" id="st">parado</div></div>`;
@@ -413,9 +448,49 @@
       if (S.running) { stop(); return; }
       start();
     };
+    root.getElementById('scan').onclick = () => scanAndShow();
+    root.getElementById('cancel').onclick = () => { scanState = null; root.getElementById('scanbox').hidden = true; };
+    root.getElementById('clear').onclick = () => { S.selectedJobs.clear(); saveSettings(); renderList(); if (S.running) stop(); };
+    root.getElementById('add').onclick = addPending;
     setupConfigUI();
     setupDrag();
+    renderList();
     (document.body || document.documentElement).appendChild(host);
+  }
+
+  function renderList() {
+    const list = root.getElementById('list');
+    if (!S.selectedJobs.size) {
+      list.innerHTML = '<div class="empty">(vazia) clique em "Ver monstros na visão"</div>';
+      return;
+    }
+    list.replaceChildren();
+    for (const t of S.selectedJobs.values()) {
+      const row = document.createElement('div'); row.className = 'it';
+      row.innerHTML = (t.img ? `<img src="${t.img}">` : '') + '<div class="nm"><span></span><small></small></div><button title="remover">×</button>';
+      row.querySelector('span').textContent = t.name;
+      row.querySelector('small').textContent = `id ${t.job}`;
+      row.querySelector('button').onclick = () => {
+        S.selectedJobs.delete(t.job); saveSettings(); renderList();
+        if (S.running && !S.selectedJobs.size) stop();
+      };
+      list.appendChild(row);
+    }
+  }
+
+  function addPending() {
+    if (!scanState) return;
+    for (const job of scanState.pending) {
+      const g = scanState.groups.get(job);
+      if (!g) continue;
+      const old = S.selectedJobs.get(job);
+      S.selectedJobs.set(job, { job, name: g.name, img: scanState.sprites.get(job) || (old && old.img) || null });
+    }
+    saveSettings();
+    renderList();
+    scanState = null;
+    root.getElementById('scanbox').hidden = true;
+    status(`${S.selectedJobs.size} monstro(s) na lista`);
   }
 
   const keyLabel = (k) => (!k ? '(sem asa)' : k.key.length === 1 ? k.key.toUpperCase() : k.key);
@@ -429,6 +504,21 @@
     const ws = root.getElementById('ws');
     wk.value = keyLabel(CONFIG.wingKey);
     ws.value = CONFIG.walkBeforeWingMs / 1000;
+
+    const mode = root.getElementById('mode');
+    const applyMode = () => {
+      const stay = CONFIG.whenIdle === 'stay';
+      root.getElementById('wkl').classList.toggle('dis', stay);
+      root.getElementById('wsl').classList.toggle('dis', stay);
+      wk.disabled = ws.disabled = stay;
+    };
+    mode.value = CONFIG.whenIdle === 'stay' ? 'stay' : 'walk';
+    mode.addEventListener('change', () => {
+      CONFIG.whenIdle = mode.value;
+      S.walkSince = 0; S.noTargetSince = 0;
+      saveSettings(); applyMode();
+    });
+    applyMode();
 
     wk.addEventListener('focus', () => { wk.value = 'aperte...'; });
     wk.addEventListener('blur', () => { wk.value = keyLabel(CONFIG.wingKey); });
@@ -508,7 +598,9 @@
   async function scanAndShow() {
     ensurePanel();
     if (!host.isConnected) (document.body || document.documentElement).appendChild(host);
+    const box = root.getElementById('scanbox');
     const body = root.getElementById('body');
+    box.hidden = false;
     if (!S.list) {
       body.innerHTML = '<div class="e">Lista de entidades ainda não encontrada. Entre no mapa e tente de novo.</div>';
       return;
@@ -516,30 +608,32 @@
     const mobs = S.list.filter((e) => isMob(e) && !isDead(e));
     if (!mobs.length) { body.innerHTML = '<div class="e">Nenhum monstro na tela.</div>'; return; }
 
-    const byJob = new Map();
+    const groups = new Map();
     for (const e of mobs) {
-      const g = byJob.get(e.job) || { job: e.job, name: entName(e), ents: [] };
-      g.ents.push(e); byJob.set(e.job, g);
+      const g = groups.get(e.job) || { job: e.job, name: entName(e), ents: [] };
+      g.ents.push(e); groups.set(e.job, g);
     }
     body.innerHTML = '<div class="c">capturando sprites…</div>';
     const sprites = await grabSprites(mobs);
+    const state = scanState = { groups, sprites, pending: new Set() };
 
     const grid = document.createElement('div'); grid.className = 'g';
-    for (const g of byJob.values()) {
+    for (const g of groups.values()) {
+      const inList = S.selectedJobs.has(g.job);
       const card = document.createElement('div');
-      card.className = 'm' + (S.selectedJobs.has(g.job) ? ' on' : '');
-      const img = sprites.get(g.job);
+      card.className = 'm' + (inList ? ' in' : '');
+      const img = sprites.get(g.job) || (inList && S.selectedJobs.get(g.job).img);
       card.innerHTML = (img ? `<img src="${img}">` : '<div class="ph">sem imagem</div>') +
-        `<div class="n"></div><div class="c">id ${g.job} · ${g.ents.length}x</div>`;
+        `<div class="n"></div><div class="c">id ${g.job} · ${g.ents.length}x${inList ? ' · na lista' : ''}</div>`;
       card.querySelector('.n').textContent = g.name;
       card.onclick = () => {
-        if (S.selectedJobs.has(g.job)) S.selectedJobs.delete(g.job); else S.selectedJobs.add(g.job);
+        if (state.pending.has(g.job)) state.pending.delete(g.job); else state.pending.add(g.job);
         card.classList.toggle('on');
       };
       grid.appendChild(card);
     }
     body.replaceChildren(grid);
-    status(S.running ? 'rodando' : 'selecione os monstros e clique em Começar');
+    status(S.running ? 'rodando' : 'selecione os monstros e clique em Adicionar à lista');
   }
 
   // ---------------------------------------------------------------- atalhos
