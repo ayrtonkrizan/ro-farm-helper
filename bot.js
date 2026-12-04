@@ -246,8 +246,9 @@
       const stuck = !isDead(S.target);
       if (stuck) S.blacklist.set(S.target.GID, t + 30000); // travou: ignora 30s
       S.target = null;
-      if (stuck && CONFIG.whenIdle === 'walk' && CONFIG.wingKey) {
-        status('preso no mesmo monstro, usando asa de mosca');
+      // só tela se não sobrou nenhum outro monstro alcançável; senão troca de alvo
+      if (stuck && CONFIG.whenIdle === 'walk' && CONFIG.wingKey && !candidates().length) {
+        status('todos os monstros inalcançáveis, usando asa de mosca');
         pressKey(CONFIG.wingKey);
         S.waitUntil = t + CONFIG.afterWingMs;
         S.walkStuck = 0; S.walkLastPos = null; S.walkSince = 0; S.noTargetSince = 0;
