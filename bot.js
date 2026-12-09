@@ -31,7 +31,7 @@
     townKey: { key: '5', code: 'Digit5', keyCode: 53, alt: true }, // atalho do @go 0 (Alt+5)
     townHealer: 'Healer',   // nome do NPC que dá o buff (basta clicar)
     townWarper: 'Warper',   // nome do NPC que teleporta (clicar e depois OK)
-    buffMissingMs: 3000,    // buff ausente por esse tempo = acabou
+    buffMissingMs: 1000,    // buff ausente por esse tempo = acabou
     buffGraceMs: 6000,      // espera depois de teleportar antes de olhar os buffs
     radiusCells: 14,        // só considera monstros até essa distância do personagem
     afterWingMs: 1800,      // espera depois de usar a asa (carregar entidades)
@@ -58,6 +58,7 @@
     walkStuck: 0,
     rt: null,              // rotina da cidade em andamento
     buffMissingSince: 0,
+    buffHadTime: false,
     cal: null,             // calibração célula->tela { A:[a,b,c,d], t }
     walkSince: 0,          // quando começou a andar sem alvo (0 = não está andando)
   };
@@ -291,7 +292,7 @@
   // ------------------------------------------------------------------ buffs
   // Os ícones de buff do roBrowser ficam em #StatusIcons (shadow DOM aberto); o nome
   // do buff está na descrição do ícone (escondida até passar o mouse, mas presente no DOM).
-  function activeBuffs() {
+  function buffElements() {
     const host = document.getElementById('StatusIcons');
     const root = host && host.shadowRoot;
     if (!root) return null;
@@ -304,9 +305,13 @@
         c.querySelectorAll('.time').forEach((x) => x.remove());
         name = c.textContent.trim();
       }
-      out.push(name || '(sem nome)');
+      out.push({ name: name || '(sem nome)', el: st });
     }
     return out;
+  }
+  function activeBuffs() {
+    const b = buffElements();
+    return b && b.map((x) => x.name);
   }
 
   // o nome do ícone pode ter espaços/linhas extras: compara por "contém", sem diferenciar maiúsculas
@@ -314,9 +319,19 @@
 
   function checkBuffLost(t) {
     if (!CONFIG.townEnabled || !CONFIG.townBuff || !CONFIG.townKey) return false;
-    const buffs = activeBuffs();
-    if (!buffs) return false;
-    if (t < S.waitUntil + CONFIG.buffGraceMs || hasBuff(buffs)) { S.buffMissingSince = 0; return false; }
+    const els = buffElements();
+    if (!els) return false;
+    if (t < S.waitUntil + CONFIG.buffGraceMs) { S.buffMissingSince = 0; S.buffHadTime = false; return false; }
+    const mine = els.find((x) => x.name.toLowerCase().includes(String(CONFIG.townBuff).toLowerCase()));
+    if (mine) {
+      S.buffMissingSince = 0;
+      // o contador do ícone zera ("") quando o tempo acaba, antes mesmo do servidor remover o buff
+      const txt = (mine.el.querySelector('.time') || {}).textContent;
+      if (txt && txt.trim()) S.buffHadTime = true;
+      else if (S.buffHadTime) { S.buffHadTime = false; return true; }
+      return false;
+    }
+    S.buffHadTime = false;
     if (!S.buffMissingSince) { S.buffMissingSince = t; return false; }
     return t - S.buffMissingSince > CONFIG.buffMissingMs;
   }
