@@ -329,6 +329,16 @@
       Object.defineProperty(ev, 'which', { get: () => k.keyCode });
       document.body.dispatchEvent(ev);
     }
+    // Solta os modificadores. O roBrowser guarda KEYS.ALT/CTRL/SHIFT a partir do último evento
+    // de teclado; se ficar "Alt apertado", o clique esquerdo vira comando do mercenário e para
+    // de atacar/falar com NPC. Um keyup de verdade do Alt traz altKey=false.
+    for (const [key, code, keyCode, on] of [['Alt', 'AltLeft', 18, k.alt], ['Control', 'ControlLeft', 17, k.ctrl], ['Shift', 'ShiftLeft', 16, k.shift]]) {
+      if (!on) continue;
+      const ev = new KeyboardEvent('keyup', { key, code, altKey: false, ctrlKey: false, shiftKey: false, bubbles: true, cancelable: true, composed: true, view: window });
+      Object.defineProperty(ev, 'keyCode', { get: () => keyCode });
+      Object.defineProperty(ev, 'which', { get: () => keyCode });
+      document.body.dispatchEvent(ev);
+    }
   }
 
   // ------------------------------------------------------------------ buffs

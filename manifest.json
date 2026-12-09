@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RO Farm Helper",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "Farm de monstros selecionados no roBrowser (uso pessoal).",
   "content_scripts": [
     {
