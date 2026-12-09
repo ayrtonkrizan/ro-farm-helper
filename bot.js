@@ -439,11 +439,12 @@
     return t - S.buffMissingSince >= CONFIG.buffMissingMs;
   }
 
-  // botão do diálogo de NPC (OK/próximo/fechar), se houver um visível
+  // botão do diálogo de NPC, se houver um visível: OK/próximo/fechar do NpcBox (texto) ou
+  // OK do NpcMenu (menu de opções, que já vem com a primeira opção marcada)
   function npcBoxButton() {
-    const host = document.getElementById('NpcBox');
-    if (!host || host.style.display === 'none' || !host.shadowRoot) return null;
-    for (const sel of ['.next', '.close']) {
+    for (const [id, sel] of [['NpcBox', '.next'], ['NpcBox', '.close'], ['NpcMenu', '.ok']]) {
+      const host = document.getElementById(id);
+      if (!host || !host.isConnected || host.style.display === 'none' || !host.shadowRoot) continue;
       const b = host.shadowRoot.querySelector(sel);
       if (b && b.style.display !== 'none' && b.getClientRects().length) return b;
     }
