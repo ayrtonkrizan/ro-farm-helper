@@ -292,6 +292,46 @@
     return { x: (mr.x1 + mr.x2) / 2 + a * dx + b * dy, y: mr.y2 + c * dx + d * dy };
   }
 
+  // entidades que o roBrowser pode "pegar" com o mouse (efeito, falcão, lobo e carrinho não)
+  const isPickable = (o) => ![-5, -6, -7, -8].includes(o.objecttype) && !o.remove_tick;
+
+  // outras entidades cuja caixa na tela cobre o ponto (elas podem roubar o clique do NPC)
+  function coveringEntities(e, x, y) {
+    const out = [];
+    for (const o of S.list || []) {
+      if (o === e || !isPickable(o)) continue;
+      const r = screenRect(o);
+      if (r && x > r.x1 && x < r.x2 && y > r.y1 && y < r.y2) out.push(o);
+    }
+    return out;
+  }
+
+  // Clique em NPC: escolhe pontos do sprite que nenhuma outra entidade cobre e confere se o
+  // pedido de contato (0x0090) realmente saiu; senão tenta o próximo ponto.
+  async function attackNpc(e) {
+    const r = screenRect(e);
+    if (!r) return attack(e);
+    const w = r.x2 - r.x1, h = r.y2 - r.y1;
+    const pts = [];
+    for (const fy of [0.65, 0.5, 0.8, 0.35]) {
+      for (const fx of [0.5, 0.35, 0.65]) {
+        const x = r.x1 + w * fx, y = r.y1 + h * fy;
+        pts.push({ x, y, n: coveringEntities(e, x, y).length });
+      }
+    }
+    pts.sort((a, b) => a.n - b.n); // estável: mantém a ordem de preferência entre empates
+    let tried = 0;
+    for (const p of pts.slice(0, 4)) {
+      const t0 = now();
+      if (!(await clickAt(p.x, p.y))) continue;
+      tried++;
+      await new Promise((res) => setTimeout(res, 600));
+      if (sentSince(0x0090, t0)) { S.lastAttackInfo = `npc-ok(${tried})`; return true; }
+    }
+    S.lastAttackInfo = tried ? `npc-sem-contato(${tried} pontos)` : 'npc-sem-ponto-livre';
+    return false;
+  }
+
   // S.lastAttackInfo diz como foi o clique: 'rect' (sprite), 'proj' (projeção da célula), 'metodo' ou 'falhou'
   async function attack(e) {
     const r = screenRect(e);
@@ -460,7 +500,7 @@
             return;
           }
           rt.lastClick = t;
-          const ok = await attack(h);
+          const ok = await attackNpc(h);
           log('clique no curandeiro:', ok, entName(h));
         }
       } else if (rt.phase === 'warper') {
@@ -471,7 +511,7 @@
           if (!w) { if (inPhase > 10000) return routineFail('teleportador não encontrado'); return; }
           if (t - rt.lastClick > 3500) {
             if (++rt.clicks > 4) return routineFail('o teleportador não abriu o diálogo');
-            rt.lastClick = t; await attack(w);
+            rt.lastClick = t; await attackNpc(w);
           }
         } else {
           // espera sair da cidade (o teleportador some da lista); clica em OK extra se aparecer
@@ -1033,7 +1073,8 @@
         const pt = r ? { x: (r.x1 + r.x2) / 2, y: r.y1 + (r.y2 - r.y1) * 0.65 } : p;
         const el = pt ? document.elementFromPoint(pt.x, pt.y) : null;
         return { nome: entName(e), job: e.job, tipo: e.objecttype, celula: e.position && [e.position[0] | 0, e.position[1] | 0],
-          retangulo: !!r, ponto: pt && [Math.round(pt.x), Math.round(pt.y)], noCanvas: !!(el && el.tagName === 'CANVAS') };
+          retangulo: !!r, ponto: pt && [Math.round(pt.x), Math.round(pt.y)], noCanvas: !!(el && el.tagName === 'CANVAS'),
+          cobertoPor: pt ? coveringEntities(e, pt.x, pt.y).map((o) => entName(o)) : [] };
       });
     },
     // ROFarm.inspect() mostra os campos de um monstro para ajustar o script
