@@ -31,7 +31,7 @@
     townKey: { key: '5', code: 'Digit5', keyCode: 53, alt: true }, // atalho do @go 0 (Alt+5)
     townHealer: 'Healer',   // nome do NPC que dá o buff (basta clicar)
     townWarper: 'Warper',   // nome do NPC que teleporta (clicar e depois OK)
-    buffMissingMs: 1000,    // buff ausente por esse tempo = acabou
+    buffMissingMs: 0,       // buff ausente por esse tempo = acabou (0 = na hora)
     buffGraceMs: 6000,      // espera depois de teleportar antes de olhar os buffs
     radiusCells: 14,        // só considera monstros até essa distância do personagem
     afterWingMs: 1800,      // espera depois de usar a asa (carregar entidades)
@@ -435,8 +435,8 @@
       return false;
     }
     S.buffHadTime = false;
-    if (!S.buffMissingSince) { S.buffMissingSince = t; return false; }
-    return t - S.buffMissingSince > CONFIG.buffMissingMs;
+    if (!S.buffMissingSince) { S.buffMissingSince = t; if (CONFIG.buffMissingMs > 0) return false; }
+    return t - S.buffMissingSince >= CONFIG.buffMissingMs;
   }
 
   // botão do diálogo de NPC (OK/próximo/fechar), se houver um visível
