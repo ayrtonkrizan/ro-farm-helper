@@ -363,6 +363,17 @@
     if (!k) return;
     const ae = document.activeElement;
     if (ae && /INPUT|TEXTAREA/.test(ae.tagName)) ae.blur();
+    // Um teclado de verdade aperta o modificador antes da tecla. O roBrowser lê KEYS.ALT/CTRL/SHIFT
+    // do evento ANTERIOR, então sem este keydown do Alt o atalho Alt+5 não é reconhecido.
+    const down = { alt: false, ctrl: false, shift: false };
+    for (const [key, code, keyCode, name] of [['Control', 'ControlLeft', 17, 'ctrl'], ['Alt', 'AltLeft', 18, 'alt'], ['Shift', 'ShiftLeft', 16, 'shift']]) {
+      if (!k[name]) continue;
+      down[name] = true;
+      const ev = new KeyboardEvent('keydown', { key, code, altKey: down.alt, ctrlKey: down.ctrl, shiftKey: down.shift, bubbles: true, cancelable: true, composed: true, view: window });
+      Object.defineProperty(ev, 'keyCode', { get: () => keyCode });
+      Object.defineProperty(ev, 'which', { get: () => keyCode });
+      document.body.dispatchEvent(ev);
+    }
     for (const type of ['keydown', 'keyup']) {
       const ev = new KeyboardEvent(type, { key: k.key, code: k.code, altKey: !!k.alt, ctrlKey: !!k.ctrl, shiftKey: !!k.shift, bubbles: true, cancelable: true, composed: true, view: window });
       Object.defineProperty(ev, 'keyCode', { get: () => k.keyCode });
