@@ -91,6 +91,24 @@
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
   }
 
+  // ------------------------------------------- pacotes enviados (diagnóstico)
+  // Guarda o opcode dos últimos pacotes que o client mandou ao servidor, para saber, por
+  // exemplo, se o clique no NPC chegou a enviar o pedido de contato (CZ_CONTACTNPC = 0x0090).
+  const wsSent = [];
+  const origWsSend = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (data) {
+    try {
+      const u8 = data instanceof ArrayBuffer ? new Uint8Array(data)
+        : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+      if (u8 && u8.length >= 2) {
+        wsSent.push({ t: performance.now(), op: u8[0] | (u8[1] << 8) });
+        if (wsSent.length > 80) wsSent.shift();
+      }
+    } catch (_) { /* nunca atrapalha o jogo */ }
+    return origWsSend.apply(this, arguments);
+  };
+  const sentSince = (op, t0) => wsSent.some((x) => x.op === op && x.t >= t0);
+
   // --------------------------------------------- descoberta das entidades
   const looksLikeEntity = (o) =>
     o && typeof o === 'object' &&
@@ -377,14 +395,16 @@
 
   function startRoutine(t) {
     S.rt = { phase: 'go', t0: t, phaseSince: t, sent: 0, tries: 0, retries: 0, clicks: 0, lastClick: 0, busy: false };
-    S.target = null; S.buffMissingSince = 0;
+    S.target = null; S.buffMissingSince = 0; S.lastRoutineStart = t;
     status(`${CONFIG.townBuff} acabou, voltando à cidade`);
   }
 
   function routineFail(msg) {
     const seen = (activeBuffs() || []).join(', ') || 'nenhum';
     stop();
-    status(`rotina da cidade falhou: ${msg} (buffs vistos: ${seen}; clique: ${S.lastAttackInfo || 'nenhum'})`);
+    const rt0 = S.lastRoutineStart || 0;
+    status(`rotina da cidade falhou: ${msg} (buffs vistos: ${seen}; clique: ${S.lastAttackInfo || 'nenhum'}; ` +
+      `contato com NPC enviado: ${sentSince(0x0090, rt0) ? 'sim' : 'não'})`);
   }
 
   // refaz o @go 0 e tenta o curandeiro de novo (o que funciona na mão); só desiste depois de 2 refações
@@ -994,6 +1014,8 @@
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
     S, CONFIG, start, stop, scan: scanAndShow, activeBuffs,
+    // __ROFARM__.sent() mostra os últimos opcodes enviados ao servidor (0x90 = clique em NPC)
+    sent() { return wsSent.slice(-30).map((x) => ({ op: '0x' + x.op.toString(16), ha_ms: Math.round(performance.now() - x.t) })); },
     // __ROFARM__.npcs() lista os NPCs conhecidos (nome, job, célula, retângulo na tela) para diagnóstico
     npcs() {
       return (S.list || []).filter((e) => !isMob(e) && !isPC(e)).map((e) => {
