@@ -23,6 +23,9 @@
     walkStuckChanges: 2,    // muda de direção depois de N cliques sem sair do lugar
     tickMs: 350,            // intervalo do loop do bot
     reclickMs: 900,         // re-clica no alvo a cada X ms (cobre ataque não contínuo)
+    warpAvoidCells: 5,      // não anda a menos de N células de um portal
+    warpAvoidMobCells: 2,   // não ataca monstro a menos de N células de um portal
+    warpNoCalibCells: 18,   // sem calibração da tela: não anda se houver portal a menos de N células
     radiusCells: 14,        // só considera monstros até essa distância do personagem
     afterWingMs: 1800,      // espera depois de usar a asa (carregar entidades)
     noTargetGraceMs: 700,   // espera um pouco antes de voar (monstro pode estar spawnando)
@@ -46,6 +49,7 @@
     walkDir: Math.random() * Math.PI * 2,
     walkLastPos: null,
     walkStuck: 0,
+    cal: null,             // calibração célula->tela { A:[a,b,c,d], t }
     walkSince: 0,          // quando começou a andar sem alvo (0 = não está andando)
   };
 
@@ -107,6 +111,7 @@
     return c && typeof c[name] === 'number' ? c[name] : fallback;
   };
   const isMob = (e) => e.objecttype === TYPE(e, 'TYPE_MOB', 5);
+  const isWarp = (e) => e.objecttype === TYPE(e, 'TYPE_WARP', -1);
   const isPC = (e) => e.objecttype === TYPE(e, 'TYPE_PC', 0);
 
   const isDead = (e) => {
@@ -168,6 +173,54 @@
   const cellDist = (a, b) =>
     Math.max(Math.abs(a.position[0] - b.position[0]), Math.abs(a.position[1] - b.position[1]));
 
+  // ------------------------------------------------------------------ portais
+  const warpList = () => (S.list || []).filter((e) => isWarp(e) && e.position && e.position.length >= 2);
+
+  // Aprende como deslocamento em células vira deslocamento em pixels (mínimos quadrados),
+  // usando os outros personagens/NPCs/monstros visíveis. Guarda o último resultado bom.
+  function calibrate(me) {
+    const mr = screenRect(me);
+    if (mr) {
+      const mx = (mr.x1 + mr.x2) / 2, my = mr.y2;
+      let sxx = 0, sxy = 0, syy = 0, ux = 0, uy = 0, vx = 0, vy = 0, n = 0;
+      for (const e of S.list || []) {
+        if (e === me || isWarp(e) || !e.position) continue;
+        const r = screenRect(e);
+        if (!r) continue;
+        const cx = e.position[0] - me.position[0], cy = e.position[1] - me.position[1];
+        if (!cx && !cy) continue;
+        const dx = (r.x1 + r.x2) / 2 - mx, dy = r.y2 - my;
+        sxx += cx * cx; sxy += cx * cy; syy += cy * cy;
+        ux += dx * cx; uy += dx * cy; vx += dy * cx; vy += dy * cy; n++;
+      }
+      const det = sxx * syy - sxy * sxy;
+      if (n >= 2 && det > 1e-3 * (sxx + syy) * (sxx + syy)) {
+        // A = [ux uy; vx vy] * inv([sxx sxy; sxy syy])
+        const a = (ux * syy - uy * sxy) / det, b = (-ux * sxy + uy * sxx) / det;
+        const c = (vx * syy - vy * sxy) / det, d = (-vx * sxy + vy * sxx) / det;
+        if (Math.abs(a * d - b * c) > 1e-3) S.cal = { A: [a, b, c, d], t: now() };
+      }
+    }
+    return S.cal && now() - S.cal.t < 300000 ? S.cal : null;
+  }
+
+  // deslocamento em pixels (a partir dos pés do personagem) -> deslocamento em células
+  function pxToCells(cal, dx, dy) {
+    const [a, b, c, d] = cal.A, det = a * d - b * c;
+    return [(d * dx - b * dy) / det, (-c * dx + a * dy) / det];
+  }
+
+  // o caminho em linha reta até o destino passa perto de algum portal?
+  function pathNearWarp(me, dc, warps) {
+    for (let t = 0; t <= 1.001; t += 0.1) {
+      const px = me.position[0] + dc[0] * t, py = me.position[1] + dc[1] * t;
+      for (const w of warps) {
+        if (Math.max(Math.abs(px - w.position[0]), Math.abs(py - w.position[1])) < CONFIG.warpAvoidCells) return true;
+      }
+    }
+    return false;
+  }
+
   // ------------------------------------------------------- input sintético
   function mouse(type, x, y, target) {
     const ev = new MouseEvent(type, {
@@ -224,8 +277,10 @@
     const me = findPlayer();
     const t = now();
     const out = [];
+    const warps = warpList();
     for (const e of S.list || []) {
       if (!isMob(e) || !S.selectedJobs.has(e.job) || isDead(e)) continue;
+      if (warps.some((w) => cellDist(w, e) <= CONFIG.warpAvoidMobCells)) continue; // perto de portal
       const bl = S.blacklist.get(e.GID);
       if (bl && bl > t) continue;
       const d = me ? cellDist(me, e) : 0;
@@ -333,12 +388,25 @@
     const cx = r ? (r.x1 + r.x2) / 2 : cr.left + cr.width / 2;
     const cy = r ? (r.y1 + r.y2) / 2 : cr.top + cr.height / 2;
     const margin = 60;
+
+    // cuidado com portais: só clica em pontos cujo caminho não chega perto de um
+    const warps = warpList();
+    const fx = r ? (r.x1 + r.x2) / 2 : cx, fy = r ? r.y2 : cy;
+    let cal = null;
+    if (warps.length) {
+      cal = calibrate(me);
+      if (!cal && warps.some((w) => cellDist(me, w) < CONFIG.warpNoCalibCells)) {
+        status('portal por perto, sem referência para andar com segurança');
+        return;
+      }
+    }
     // tenta algumas direções até achar um ponto livre (sem janela da UI por cima)
     for (let i = 0; i < 6; i++) {
       const dir = S.walkDir + i * (Math.PI / 3);
       const dist = Math.min(cr.width, cr.height) * (0.28 + Math.random() * 0.1);
       const x = Math.min(cr.right - margin, Math.max(cr.left + margin, cx + Math.cos(dir) * dist));
       const y = Math.min(cr.bottom - margin, Math.max(cr.top + margin, cy + Math.sin(dir) * dist));
+      if (cal && pathNearWarp(me, pxToCells(cal, x - fx, y - fy), warps)) continue; // caminho passa perto de portal
       if (await clickAt(x, y)) { S.walkDir = dir; return; }
     }
   }
