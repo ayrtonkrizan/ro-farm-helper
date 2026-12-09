@@ -57,6 +57,8 @@
     walkLastPos: null,
     walkStuck: 0,
     lastAttackInfo: '',
+    autoBuffs: [],         // [{ name, key, nextTry, tries }] buffs reaplicados sozinhos
+    castUntil: 0,
     rt: null,              // rotina da cidade em andamento
     buffMissingSince: 0,
     buffHadTime: false,
@@ -76,6 +78,10 @@
   if ('townKey' in settings) CONFIG.townKey = settings.townKey;
   if (typeof settings.townHealer === 'string' && settings.townHealer) CONFIG.townHealer = settings.townHealer;
   if (typeof settings.townWarper === 'string' && settings.townWarper) CONFIG.townWarper = settings.townWarper;
+  if (Array.isArray(settings.autoBuffs)) {
+    S.autoBuffs = settings.autoBuffs.filter((x) => x && typeof x.name === 'string' && x.key)
+      .map((x) => ({ name: x.name, key: x.key, nextTry: 0, tries: 0 }));
+  }
   if (settings.whenIdle === 'walk' || settings.whenIdle === 'stay') CONFIG.whenIdle = settings.whenIdle;
   if (Array.isArray(settings.targets)) {
     for (const t of settings.targets) if (t && Number.isFinite(t.job)) S.selectedJobs.set(t.job, t);
@@ -85,6 +91,7 @@
     settings.walkBeforeWingMs = CONFIG.walkBeforeWingMs;
     settings.whenIdle = CONFIG.whenIdle;
     settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
+    settings.autoBuffs = S.autoBuffs.map(({ name, key }) => ({ name, key }));
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs;
     settings.targets = [...S.selectedJobs.values()];
@@ -439,6 +446,27 @@
     return t - S.buffMissingSince >= CONFIG.buffMissingMs;
   }
 
+  // Reaplica buffs de skills de "tecla única" (ex.: Improve Concentration, Falcon Eyes): quando o
+  // ícone do buff não está na tela, aperta o atalho dele. Se não pegar (sem SP, sem item), tenta
+  // 3 vezes e espera 30 s para não ficar apertando à toa.
+  function autoBuffStep(t) {
+    if (!S.autoBuffs.length) return false;
+    const names = activeBuffs();
+    if (!names || t < S.waitUntil + CONFIG.buffGraceMs) return false;
+    for (const ab of S.autoBuffs) {
+      if (names.some((n) => n.toLowerCase().includes(ab.name.toLowerCase()))) { ab.tries = 0; continue; }
+      if (t < ab.nextTry) continue;
+      pressKey(ab.key);
+      ab.tries++;
+      ab.nextTry = t + (ab.tries >= 3 ? 30000 : 2500);
+      if (ab.tries >= 3) ab.tries = 0;
+      S.castUntil = t + 800; // dá um tempo para a skill sair antes do próximo clique
+      status(`reaplicando ${ab.name}`);
+      return true;
+    }
+    return false;
+  }
+
   // botão do diálogo de NPC, se houver um visível: OK/próximo/fechar do NpcBox (texto) ou
   // OK do NpcMenu (menu de opções, que já vem com a primeira opção marcada)
   function npcBoxButton() {
@@ -564,6 +592,8 @@
     const t = now();
     if (S.rt) { await routineStep(t); return; }
     if (checkBuffLost(t)) { startRoutine(t); return; }
+    if (t < S.castUntil) return;
+    if (autoBuffStep(t)) return;
     if (t < S.waitUntil) return;
 
     // alvo atual
@@ -808,6 +838,13 @@
           <label>NPC curandeiro<input id="th" type="text"></label>
           <label>NPC teleportador<input id="tw" type="text"></label>
         </div>
+        <div class="cfg" id="acfg">
+          <div class="t" style="margin:0">Buffs automáticos (uma tecla)</div>
+          <div class="l" id="ablist"></div>
+          <label>Buff<select id="abn"></select></label>
+          <label>Tecla do atalho<input id="abk" readonly></label>
+          <div class="b"><button class="x" id="abr">Ver buffs ativos</button><button class="go" id="aba">Adicionar</button></div>
+        </div>
         <div class="b"><button class="go" id="go">Começar</button><button class="x" id="close">Fechar</button></div>
         </div>
         <div class="s" id="st">parado</div></div>`;
@@ -831,6 +868,7 @@
     applyMin();
     setupConfigUI();
     setupTownUI();
+    setupAutoBuffUI();
     setupDrag();
     renderList();
     (document.body || document.documentElement).appendChild(host);
@@ -894,6 +932,41 @@
     });
   }
 
+  function setupAutoBuffUI() {
+    const list = root.getElementById('ablist'), sel = root.getElementById('abn');
+    let key = null;
+    const render = () => {
+      if (!S.autoBuffs.length) { list.innerHTML = '<div class="empty">(nenhum)</div>'; return; }
+      list.replaceChildren();
+      for (const ab of S.autoBuffs) {
+        const row = document.createElement('div'); row.className = 'it';
+        row.innerHTML = '<div class="nm"><span></span><small></small></div><button title="remover">×</button>';
+        row.querySelector('span').textContent = ab.name;
+        row.querySelector('small').textContent = 'tecla ' + keyLabel(ab.key);
+        row.querySelector('button').onclick = () => { S.autoBuffs = S.autoBuffs.filter((x) => x !== ab); saveSettings(); render(); };
+        list.appendChild(row);
+      }
+    };
+    const fill = () => {
+      const names = [...new Set((activeBuffs() || []).filter((n) => n && n !== '(sem nome)'))];
+      sel.replaceChildren(...names.map((n) => { const o = document.createElement('option'); o.value = o.textContent = n; return o; }));
+    };
+    bindKeyInput(root.getElementById('abk'), () => key, (v) => { key = v; });
+    root.getElementById('abr').onclick = () => {
+      const b = activeBuffs();
+      fill();
+      status(b === null ? 'área de buffs não encontrada' : b.length ? 'buffs ativos: ' + b.join(', ') : 'nenhum buff ativo (use a skill uma vez e clique de novo)');
+    };
+    root.getElementById('aba').onclick = () => {
+      if (!sel.value || !key) { status('escolha um buff ativo e a tecla do atalho'); return; }
+      S.autoBuffs = S.autoBuffs.filter((x) => x.name !== sel.value);
+      S.autoBuffs.push({ name: sel.value, key, nextTry: 0, tries: 0 });
+      saveSettings(); render();
+      status(`${sel.value}: reaplicar com ${keyLabel(key)}`);
+    };
+    fill(); render();
+  }
+
   function setupTownUI() {
     const te = root.getElementById('te'), tb = root.getElementById('tb');
     const th = root.getElementById('th'), tw = root.getElementById('tw');
@@ -919,7 +992,7 @@
 
   function setupConfigUI() {
     // o jogo não pode receber as teclas digitadas aqui
-    for (const id of ['cfg', 'tcfg']) {
+    for (const id of ['cfg', 'tcfg', 'acfg']) {
       const box = root.getElementById(id);
       for (const t of ['keydown', 'keyup', 'keypress']) box.addEventListener(t, (ev) => ev.stopPropagation());
     }
