@@ -56,6 +56,7 @@
     walkDir: Math.random() * Math.PI * 2,
     walkLastPos: null,
     walkStuck: 0,
+    lastAttackInfo: '',
     rt: null,              // rotina da cidade em andamento
     buffMissingSince: 0,
     buffHadTime: false,
@@ -260,18 +261,41 @@
     return true;
   }
 
+  // posição na tela de uma entidade que não tem retângulo de sprite (NPC invisível etc.),
+  // projetando a célula dela com a calibração célula->pixel
+  function projectToScreen(e) {
+    const me = findPlayer();
+    if (!me || !e.position) return null;
+    const mr = screenRect(me);
+    const cal = calibrate(me);
+    if (!mr || !cal) return null;
+    const [a, b, c, d] = cal.A;
+    const dx = e.position[0] - me.position[0], dy = e.position[1] - me.position[1];
+    return { x: (mr.x1 + mr.x2) / 2 + a * dx + b * dy, y: mr.y2 + c * dx + d * dy };
+  }
+
+  // S.lastAttackInfo diz como foi o clique: 'rect' (sprite), 'proj' (projeção da célula), 'metodo' ou 'falhou'
   async function attack(e) {
     const r = screenRect(e);
     if (r) {
       // mira no meio-baixo do sprite (corpo, não a cabeça/nome)
       const x = (r.x1 + r.x2) / 2, y = r.y1 + (r.y2 - r.y1) * 0.65;
-      if (await clickAt(x, y)) return true;
+      if (await clickAt(x, y)) { S.lastAttackInfo = 'rect'; return true; }
+    } else {
+      const p = projectToScreen(e);
+      if (p) {
+        // tenta no chão da célula e um pouco acima (corpo do NPC)
+        for (const dy of [-18, 0, -36]) {
+          if (await clickAt(p.x, p.y + dy)) { S.lastAttackInfo = 'proj'; return true; }
+        }
+      }
     }
     // fallback: método do próprio objeto, se existir
     if (typeof e.onMouseDown === 'function') {
-      try { e.onMouseDown(); if (typeof e.onMouseUp === 'function') e.onMouseUp(); return true; }
+      try { e.onMouseDown(); if (typeof e.onMouseUp === 'function') e.onMouseUp(); S.lastAttackInfo = 'metodo'; return true; }
       catch (err) { log('onMouseDown falhou', err); }
     }
+    S.lastAttackInfo = r ? 'rect-coberto' : 'sem-retangulo';
     return false;
   }
 
@@ -360,7 +384,7 @@
   function routineFail(msg) {
     const seen = (activeBuffs() || []).join(', ') || 'nenhum';
     stop();
-    status(`rotina da cidade falhou: ${msg} (buffs vistos: ${seen})`);
+    status(`rotina da cidade falhou: ${msg} (buffs vistos: ${seen}; clique: ${S.lastAttackInfo || 'nenhum'})`);
   }
 
   // refaz o @go 0 e tenta o curandeiro de novo (o que funciona na mão); só desiste depois de 2 refações
@@ -970,6 +994,16 @@
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
     S, CONFIG, start, stop, scan: scanAndShow, activeBuffs,
+    // __ROFARM__.npcs() lista os NPCs conhecidos (nome, job, célula, retângulo na tela) para diagnóstico
+    npcs() {
+      return (S.list || []).filter((e) => !isMob(e) && !isPC(e)).map((e) => {
+        const r = screenRect(e), p = r ? null : projectToScreen(e);
+        const pt = r ? { x: (r.x1 + r.x2) / 2, y: r.y1 + (r.y2 - r.y1) * 0.65 } : p;
+        const el = pt ? document.elementFromPoint(pt.x, pt.y) : null;
+        return { nome: entName(e), job: e.job, tipo: e.objecttype, celula: e.position && [e.position[0] | 0, e.position[1] | 0],
+          retangulo: !!r, ponto: pt && [Math.round(pt.x), Math.round(pt.y)], noCanvas: !!(el && el.tagName === 'CANVAS') };
+      });
+    },
     // ROFarm.inspect() mostra os campos de um monstro para ajustar o script
     inspect() {
       const e = (S.list || []).find(isMob);
