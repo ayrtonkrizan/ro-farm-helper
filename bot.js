@@ -26,6 +26,13 @@
     warpAvoidCells: 5,      // não anda a menos de N células de um portal
     warpAvoidMobCells: 2,   // não ataca monstro a menos de N células de um portal
     warpNoCalibCells: 18,   // sem calibração da tela: não anda se houver portal a menos de N células
+    townEnabled: false,     // volta à cidade quando o buff acabar
+    townBuff: 'Blessing',   // nome do buff monitorado (como aparece ao passar o mouse no ícone)
+    townKey: { key: '5', code: 'Digit5', keyCode: 53, alt: true }, // atalho do @go 0 (Alt+5)
+    townHealer: 'Healer',   // nome do NPC que dá o buff (basta clicar)
+    townWarper: 'Warper',   // nome do NPC que teleporta (clicar e depois OK)
+    buffMissingMs: 3000,    // buff ausente por esse tempo = acabou
+    buffGraceMs: 6000,      // espera depois de teleportar antes de olhar os buffs
     radiusCells: 14,        // só considera monstros até essa distância do personagem
     afterWingMs: 1800,      // espera depois de usar a asa (carregar entidades)
     noTargetGraceMs: 700,   // espera um pouco antes de voar (monstro pode estar spawnando)
@@ -49,6 +56,8 @@
     walkDir: Math.random() * Math.PI * 2,
     walkLastPos: null,
     walkStuck: 0,
+    rt: null,              // rotina da cidade em andamento
+    buffMissingSince: 0,
     cal: null,             // calibração célula->tela { A:[a,b,c,d], t }
     walkSince: 0,          // quando começou a andar sem alvo (0 = não está andando)
   };
@@ -60,6 +69,11 @@
   if ('wingKey' in settings) CONFIG.wingKey = settings.wingKey; // null = sem asa
   if (Number.isFinite(settings.walkBeforeWingMs)) CONFIG.walkBeforeWingMs = settings.walkBeforeWingMs;
   if (Number.isFinite(settings.targetTimeoutMs)) CONFIG.targetTimeoutMs = settings.targetTimeoutMs;
+  if (typeof settings.townEnabled === 'boolean') CONFIG.townEnabled = settings.townEnabled;
+  if (typeof settings.townBuff === 'string') CONFIG.townBuff = settings.townBuff;
+  if ('townKey' in settings) CONFIG.townKey = settings.townKey;
+  if (typeof settings.townHealer === 'string' && settings.townHealer) CONFIG.townHealer = settings.townHealer;
+  if (typeof settings.townWarper === 'string' && settings.townWarper) CONFIG.townWarper = settings.townWarper;
   if (settings.whenIdle === 'walk' || settings.whenIdle === 'stay') CONFIG.whenIdle = settings.whenIdle;
   if (Array.isArray(settings.targets)) {
     for (const t of settings.targets) if (t && Number.isFinite(t.job)) S.selectedJobs.set(t.job, t);
@@ -68,6 +82,8 @@
     settings.wingKey = CONFIG.wingKey;
     settings.walkBeforeWingMs = CONFIG.walkBeforeWingMs;
     settings.whenIdle = CONFIG.whenIdle;
+    settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
+    settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs;
     settings.targets = [...S.selectedJobs.values()];
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
@@ -265,11 +281,119 @@
     const ae = document.activeElement;
     if (ae && /INPUT|TEXTAREA/.test(ae.tagName)) ae.blur();
     for (const type of ['keydown', 'keyup']) {
-      const ev = new KeyboardEvent(type, { key: k.key, code: k.code, bubbles: true, cancelable: true, composed: true, view: window });
+      const ev = new KeyboardEvent(type, { key: k.key, code: k.code, altKey: !!k.alt, ctrlKey: !!k.ctrl, shiftKey: !!k.shift, bubbles: true, cancelable: true, composed: true, view: window });
       Object.defineProperty(ev, 'keyCode', { get: () => k.keyCode });
       Object.defineProperty(ev, 'which', { get: () => k.keyCode });
       document.body.dispatchEvent(ev);
     }
+  }
+
+  // ------------------------------------------------------------------ buffs
+  // Os ícones de buff do roBrowser ficam em #StatusIcons (shadow DOM aberto); o nome
+  // do buff está na descrição do ícone (escondida até passar o mouse, mas presente no DOM).
+  function activeBuffs() {
+    const host = document.getElementById('StatusIcons');
+    const root = host && host.shadowRoot;
+    if (!root) return null;
+    const out = [];
+    for (const st of root.querySelectorAll('.state')) {
+      const line = st.querySelector('.description > div');
+      let name = '';
+      if (line) {
+        const c = line.cloneNode(true);
+        c.querySelectorAll('.time').forEach((x) => x.remove());
+        name = c.textContent.trim();
+      }
+      out.push(name || '(sem nome)');
+    }
+    return out;
+  }
+
+  function checkBuffLost(t) {
+    if (!CONFIG.townEnabled || !CONFIG.townBuff || !CONFIG.townKey) return false;
+    const buffs = activeBuffs();
+    if (!buffs) return false;
+    if (t < S.waitUntil + CONFIG.buffGraceMs || buffs.includes(CONFIG.townBuff)) { S.buffMissingSince = 0; return false; }
+    if (!S.buffMissingSince) { S.buffMissingSince = t; return false; }
+    return t - S.buffMissingSince > CONFIG.buffMissingMs;
+  }
+
+  // botão do diálogo de NPC (OK/próximo/fechar), se houver um visível
+  function npcBoxButton() {
+    const host = document.getElementById('NpcBox');
+    if (!host || host.style.display === 'none' || !host.shadowRoot) return null;
+    for (const sel of ['.next', '.close']) {
+      const b = host.shadowRoot.querySelector(sel);
+      if (b && b.style.display !== 'none' && b.getClientRects().length) return b;
+    }
+    return null;
+  }
+
+  const findNpc = (name) => (S.list || []).find((e) =>
+    !isMob(e) && !isPC(e) && !isWarp(e) && !e.remove_tick &&
+    String(entName(e)).toLowerCase().includes(String(name).toLowerCase()));
+
+  function startRoutine(t) {
+    S.rt = { phase: 'go', t0: t, phaseSince: t, sent: 0, tries: 0, clicks: 0, lastClick: 0, busy: false };
+    S.target = null; S.buffMissingSince = 0;
+    status(`${CONFIG.townBuff} acabou, voltando à cidade`);
+  }
+
+  function routineFail(msg) {
+    stop();
+    status('rotina da cidade falhou: ' + msg);
+  }
+
+  function routineNext(phase, t) {
+    S.rt.phase = phase; S.rt.phaseSince = t; S.rt.clicks = 0; S.rt.lastClick = 0; S.rt.sub = null;
+  }
+
+  async function routineStep(t) {
+    const rt = S.rt;
+    if (rt.busy) return;
+    rt.busy = true;
+    try {
+      const inPhase = t - rt.phaseSince;
+      if (rt.phase === 'go') {
+        // aperta o atalho do @go 0 e espera o Healer aparecer (mapa novo carregado)
+        if (!rt.sent) { pressKey(CONFIG.townKey); rt.sent = t; return; }
+        if (findNpc(CONFIG.townHealer) && t - rt.sent > 2500) { routineNext('healer', t); status('indo ao curandeiro'); return; }
+        if (t - rt.sent > 15000) {
+          if (++rt.tries > 2) return routineFail('não chegou na cidade (confira o atalho do @go 0 e o nome do curandeiro)');
+          rt.sent = 0;
+        }
+      } else if (rt.phase === 'healer') {
+        if (activeBuffs()?.includes(CONFIG.townBuff)) { routineNext('warper', t); status('buff recebido, indo ao teleportador'); return; }
+        const b = npcBoxButton(); if (b) b.click();
+        const h = findNpc(CONFIG.townHealer);
+        if (!h) { if (inPhase > 10000) return routineFail('curandeiro não encontrado'); return; }
+        if (t - rt.lastClick > 3500) {
+          if (++rt.clicks > 4) return routineFail('o curandeiro não deu o buff');
+          rt.lastClick = t; await attack(h);
+        }
+      } else if (rt.phase === 'warper') {
+        const w = findNpc(CONFIG.townWarper);
+        if (rt.sub !== 'tele') {
+          const b = npcBoxButton();
+          if (b) { b.click(); rt.sub = 'tele'; rt.subSince = t; status('teleportando'); return; }
+          if (!w) { if (inPhase > 10000) return routineFail('teleportador não encontrado'); return; }
+          if (t - rt.lastClick > 3500) {
+            if (++rt.clicks > 4) return routineFail('o teleportador não abriu o diálogo');
+            rt.lastClick = t; await attack(w);
+          }
+        } else {
+          // espera sair da cidade (o teleportador some da lista); clica em OK extra se aparecer
+          const b = npcBoxButton(); if (b && t - (rt.lastOk || 0) > 1500) { rt.lastOk = t; b.click(); }
+          if (w) { if (t - rt.subSince > 25000) return routineFail('não teleportou'); return; }
+          if (!rt.gone) { rt.gone = t; return; }
+          if (t - rt.gone > 3000) {
+            S.rt = null; S.waitUntil = t + 2000; S.noTargetSince = 0; S.walkSince = 0;
+            S.walkStuck = 0; S.walkLastPos = null; S.blacklist.clear();
+            status('rodando');
+          }
+        }
+      }
+    } finally { if (S.rt === rt) rt.busy = false; }
   }
 
   // --------------------------------------------------------------- bot loop
@@ -294,6 +418,8 @@
   async function tick() {
     if (!S.running) return;
     const t = now();
+    if (S.rt) { await routineStep(t); return; }
+    if (checkBuffLost(t)) { startRoutine(t); return; }
     if (t < S.waitUntil) return;
 
     // alvo atual
@@ -420,7 +546,7 @@
   }
 
   function stop() {
-    S.running = false; S.target = null;
+    S.running = false; S.target = null; S.rt = null; S.buffMissingSince = 0;
     clearInterval(S.timer); S.timer = null;
     status('parado');
   }
@@ -505,6 +631,7 @@
         .cfg label.dis{opacity:.4}
         .cfg input,.cfg select{width:150px;box-sizing:border-box;padding:4px 6px;border-radius:6px;border:1px solid #555;background:#1b1e25;color:#eee;font:inherit}
         .cfg input{text-align:center}
+        .cfg input[type=checkbox]{width:auto}
         .cfg input[readonly]{cursor:pointer}
         .b{display:flex;gap:6px;margin-top:8px}
         button{flex:1;padding:6px;border-radius:6px;border:0;cursor:pointer;font-weight:600}
@@ -529,6 +656,14 @@
           <label>Segundos no mesmo monstro antes de telar<input id="tt" type="number" min="1" max="120" step="1"></label>
           <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
         </div>
+        <div class="cfg" id="tcfg">
+          <label>Voltar à cidade se o buff acabar<input type="checkbox" id="te"></label>
+          <label>Buff monitorado<select id="tb"></select></label>
+          <div class="b"><button class="x" id="tbr">Ver buffs ativos</button></div>
+          <label>Tecla do @go 0<input id="tk" readonly></label>
+          <label>NPC curandeiro<input id="th" type="text"></label>
+          <label>NPC teleportador<input id="tw" type="text"></label>
+        </div>
         <div class="b"><button class="go" id="go">Começar</button><button class="x" id="close">Fechar</button></div>
         </div>
         <div class="s" id="st">parado</div></div>`;
@@ -551,6 +686,7 @@
     minBtn.onclick = () => { settings.min = !settings.min; saveSettings(); applyMin(); };
     applyMin();
     setupConfigUI();
+    setupTownUI();
     setupDrag();
     renderList();
     (document.body || document.documentElement).appendChild(host);
@@ -591,12 +727,58 @@
     status(`${S.selectedJobs.size} monstro(s) na lista`);
   }
 
-  const keyLabel = (k) => (!k ? '(sem asa)' : k.key.length === 1 ? k.key.toUpperCase() : k.key);
+  const keyLabel = (k) => {
+    if (!k) return '(nenhuma)';
+    const base = /^Digit\d$/.test(k.code || '') ? k.code.slice(5) : /^Key[A-Z]$/.test(k.code || '') ? k.code.slice(3)
+      : k.key.length === 1 ? k.key.toUpperCase() : k.key;
+    return (k.ctrl ? 'Ctrl+' : '') + (k.alt ? 'Alt+' : '') + (k.shift ? 'Shift+' : '') + base;
+  };
+
+  // campo que captura uma tecla (com modificadores); Backspace/Delete limpa, Esc cancela
+  function bindKeyInput(input, get, set) {
+    input.value = keyLabel(get());
+    input.addEventListener('focus', () => { input.value = 'aperte...'; });
+    input.addEventListener('blur', () => { input.value = keyLabel(get()); });
+    input.addEventListener('keydown', (ev) => {
+      ev.preventDefault(); ev.stopPropagation();
+      if (['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) return;
+      if (ev.key === 'Escape') { input.blur(); return; }
+      if (ev.key === 'Backspace' || ev.key === 'Delete') set(null);
+      else set({ key: ev.key, code: ev.code, keyCode: ev.keyCode, alt: ev.altKey, ctrl: ev.ctrlKey, shift: ev.shiftKey });
+      saveSettings();
+      input.blur();
+    });
+  }
+
+  function setupTownUI() {
+    const te = root.getElementById('te'), tb = root.getElementById('tb');
+    const th = root.getElementById('th'), tw = root.getElementById('tw');
+    te.checked = CONFIG.townEnabled;
+    te.addEventListener('change', () => { CONFIG.townEnabled = te.checked; S.buffMissingSince = 0; saveSettings(); });
+    const fill = () => {
+      const names = new Set([CONFIG.townBuff, ...(activeBuffs() || [])].filter(Boolean));
+      tb.replaceChildren(...[...names].map((n) => { const o = document.createElement('option'); o.value = o.textContent = n; return o; }));
+      tb.value = CONFIG.townBuff;
+    };
+    fill();
+    tb.addEventListener('change', () => { CONFIG.townBuff = tb.value; saveSettings(); });
+    root.getElementById('tbr').onclick = () => {
+      const b = activeBuffs();
+      fill();
+      status(b === null ? 'área de buffs não encontrada' : b.length ? 'buffs ativos: ' + b.join(', ') : 'nenhum buff ativo');
+    };
+    bindKeyInput(root.getElementById('tk'), () => CONFIG.townKey, (v) => { CONFIG.townKey = v; });
+    th.value = CONFIG.townHealer; tw.value = CONFIG.townWarper;
+    th.addEventListener('change', () => { CONFIG.townHealer = th.value.trim() || 'Healer'; th.value = CONFIG.townHealer; saveSettings(); });
+    tw.addEventListener('change', () => { CONFIG.townWarper = tw.value.trim() || 'Warper'; tw.value = CONFIG.townWarper; saveSettings(); });
+  }
 
   function setupConfigUI() {
-    const cfg = root.getElementById('cfg');
     // o jogo não pode receber as teclas digitadas aqui
-    for (const t of ['keydown', 'keyup', 'keypress']) cfg.addEventListener(t, (ev) => ev.stopPropagation());
+    for (const id of ['cfg', 'tcfg']) {
+      const box = root.getElementById(id);
+      for (const t of ['keydown', 'keyup', 'keypress']) box.addEventListener(t, (ev) => ev.stopPropagation());
+    }
 
     const wk = root.getElementById('wk');
     const ws = root.getElementById('ws');
@@ -629,17 +811,7 @@
     });
     applyMode();
 
-    wk.addEventListener('focus', () => { wk.value = 'aperte...'; });
-    wk.addEventListener('blur', () => { wk.value = keyLabel(CONFIG.wingKey); });
-    wk.addEventListener('keydown', (ev) => {
-      ev.preventDefault(); ev.stopPropagation();
-      if (['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) return;
-      if (ev.key === 'Escape') { wk.blur(); return; }
-      if (ev.key === 'Backspace' || ev.key === 'Delete') CONFIG.wingKey = null;
-      else CONFIG.wingKey = { key: ev.key, code: ev.code, keyCode: ev.keyCode };
-      saveSettings();
-      wk.blur();
-    });
+    bindKeyInput(wk, () => CONFIG.wingKey, (v) => { CONFIG.wingKey = v; });
 
     ws.addEventListener('change', () => {
       let v = parseFloat(ws.value);
@@ -759,7 +931,7 @@
 
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
-    S, CONFIG, start, stop, scan: scanAndShow,
+    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs,
     // ROFarm.inspect() mostra os campos de um monstro para ajustar o script
     inspect() {
       const e = (S.list || []).find(isMob);
