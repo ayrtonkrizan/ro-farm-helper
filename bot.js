@@ -309,11 +309,14 @@
     return out;
   }
 
+  // o nome do ícone pode ter espaços/linhas extras: compara por "contém", sem diferenciar maiúsculas
+  const hasBuff = (buffs) => !!buffs && buffs.some((n) => n.toLowerCase().includes(String(CONFIG.townBuff).toLowerCase()));
+
   function checkBuffLost(t) {
     if (!CONFIG.townEnabled || !CONFIG.townBuff || !CONFIG.townKey) return false;
     const buffs = activeBuffs();
     if (!buffs) return false;
-    if (t < S.waitUntil + CONFIG.buffGraceMs || buffs.includes(CONFIG.townBuff)) { S.buffMissingSince = 0; return false; }
+    if (t < S.waitUntil + CONFIG.buffGraceMs || hasBuff(buffs)) { S.buffMissingSince = 0; return false; }
     if (!S.buffMissingSince) { S.buffMissingSince = t; return false; }
     return t - S.buffMissingSince > CONFIG.buffMissingMs;
   }
@@ -334,17 +337,29 @@
     String(entName(e)).toLowerCase().includes(String(name).toLowerCase()));
 
   function startRoutine(t) {
-    S.rt = { phase: 'go', t0: t, phaseSince: t, sent: 0, tries: 0, clicks: 0, lastClick: 0, busy: false };
+    S.rt = { phase: 'go', t0: t, phaseSince: t, sent: 0, tries: 0, retries: 0, clicks: 0, lastClick: 0, busy: false };
     S.target = null; S.buffMissingSince = 0;
     status(`${CONFIG.townBuff} acabou, voltando à cidade`);
   }
 
   function routineFail(msg) {
+    const seen = (activeBuffs() || []).join(', ') || 'nenhum';
     stop();
-    status('rotina da cidade falhou: ' + msg);
+    status(`rotina da cidade falhou: ${msg} (buffs vistos: ${seen})`);
+  }
+
+  // refaz o @go 0 e tenta o curandeiro de novo (o que funciona na mão); só desiste depois de 2 refações
+  function routineRetryTown(t, why) {
+    const rt = S.rt;
+    if (++rt.retries > 2) return false;
+    log('refazendo @go 0:', why);
+    rt.phase = 'go'; rt.phaseSince = t; rt.sent = 0; rt.tries = 0; rt.clicks = 0; rt.lastClick = 0;
+    status(`${why}, refazendo @go 0 (${rt.retries}/2)`);
+    return true;
   }
 
   function routineNext(phase, t) {
+    log('rotina:', phase);
     S.rt.phase = phase; S.rt.phaseSince = t; S.rt.clicks = 0; S.rt.lastClick = 0; S.rt.sub = null;
   }
 
@@ -357,19 +372,27 @@
       if (rt.phase === 'go') {
         // aperta o atalho do @go 0 e espera o Healer aparecer (mapa novo carregado)
         if (!rt.sent) { pressKey(CONFIG.townKey); rt.sent = t; return; }
-        if (findNpc(CONFIG.townHealer) && t - rt.sent > 2500) { routineNext('healer', t); status('indo ao curandeiro'); return; }
+        if (findNpc(CONFIG.townHealer) && t - rt.sent > 4000) { routineNext('healer', t); status('indo ao curandeiro'); return; }
         if (t - rt.sent > 15000) {
           if (++rt.tries > 2) return routineFail('não chegou na cidade (confira o atalho do @go 0 e o nome do curandeiro)');
           rt.sent = 0;
         }
       } else if (rt.phase === 'healer') {
-        if (activeBuffs()?.includes(CONFIG.townBuff)) { routineNext('warper', t); status('buff recebido, indo ao teleportador'); return; }
+        if (hasBuff(activeBuffs())) { routineNext('warper', t); status('buff recebido, indo ao teleportador'); return; }
         const b = npcBoxButton(); if (b) b.click();
         const h = findNpc(CONFIG.townHealer);
-        if (!h) { if (inPhase > 10000) return routineFail('curandeiro não encontrado'); return; }
+        if (!h) {
+          if (inPhase > 10000) { if (!routineRetryTown(t, 'curandeiro não encontrado')) routineFail('curandeiro não encontrado'); }
+          return;
+        }
         if (t - rt.lastClick > 3500) {
-          if (++rt.clicks > 4) return routineFail('o curandeiro não deu o buff');
-          rt.lastClick = t; await attack(h);
+          if (++rt.clicks > 3) {
+            if (!routineRetryTown(t, 'curandeiro não respondeu')) routineFail('o curandeiro não deu o buff');
+            return;
+          }
+          rt.lastClick = t;
+          const ok = await attack(h);
+          log('clique no curandeiro:', ok, entName(h));
         }
       } else if (rt.phase === 'warper') {
         const w = findNpc(CONFIG.townWarper);
