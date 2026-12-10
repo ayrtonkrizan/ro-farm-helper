@@ -30,6 +30,9 @@
     townBuff: 'Blessing',   // nome do buff monitorado (como aparece ao passar o mouse no ícone)
     townKey: { key: '5', code: 'Digit5', keyCode: 53, alt: true }, // atalho do @go 0 (Alt+5)
     townHealer: 'Healer',   // nome do NPC que dá o buff (basta clicar)
+    enchantEnabled: false,  // encanta a arma antes de ir ao Warper
+    enchantElement: 'Sagrado', // Terra, Vento, Água, Fogo, Fantasma, Sombrio ou Sagrado
+    townEnchanter: 'Encantador Elemental',
     townWarper: 'Warper',   // nome do NPC que teleporta (clicar e depois OK)
     buffMissingMs: 0,       // buff ausente por esse tempo = acabou (0 = na hora)
     buffGraceMs: 6000,      // espera depois de teleportar antes de olhar os buffs
@@ -82,6 +85,9 @@
     S.autoBuffs = settings.autoBuffs.filter((x) => x && typeof x.name === 'string' && x.key)
       .map((x) => ({ name: x.name, key: x.key, nextTry: 0, tries: 0 }));
   }
+  if (typeof settings.enchantEnabled === 'boolean') CONFIG.enchantEnabled = settings.enchantEnabled;
+  if (typeof settings.enchantElement === 'string' && settings.enchantElement) CONFIG.enchantElement = settings.enchantElement;
+  if (typeof settings.townEnchanter === 'string' && settings.townEnchanter) CONFIG.townEnchanter = settings.townEnchanter;
   if (settings.whenIdle === 'walk' || settings.whenIdle === 'stay') CONFIG.whenIdle = settings.whenIdle;
   if (Array.isArray(settings.targets)) {
     for (const t of settings.targets) if (t && Number.isFinite(t.job)) S.selectedJobs.set(t.job, t);
@@ -92,6 +98,7 @@
     settings.whenIdle = CONFIG.whenIdle;
     settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
     settings.autoBuffs = S.autoBuffs.map(({ name, key }) => ({ name, key }));
+    settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs;
     settings.targets = [...S.selectedJobs.values()];
@@ -469,8 +476,10 @@
 
   // botão do diálogo de NPC, se houver um visível: OK/próximo/fechar do NpcBox (texto) ou
   // OK do NpcMenu (menu de opções, que já vem com a primeira opção marcada)
-  function npcBoxButton() {
-    for (const [id, sel] of [['NpcBox', '.next'], ['NpcBox', '.close'], ['NpcMenu', '.ok']]) {
+  function npcBoxButton(includeMenu = true) {
+    const list = [['NpcBox', '.next'], ['NpcBox', '.close']];
+    if (includeMenu) list.push(['NpcMenu', '.ok']);
+    for (const [id, sel] of list) {
       const host = document.getElementById(id);
       if (!host || !host.isConnected || host.style.display === 'none' || !host.shadowRoot) continue;
       const b = host.shadowRoot.querySelector(sel);
@@ -478,6 +487,16 @@
     }
     return null;
   }
+
+  // menu de opções do NPC aberto (itens + botão OK), ou null
+  function npcMenuInfo() {
+    const host = document.getElementById('NpcMenu');
+    if (!host || !host.isConnected || host.style.display === 'none' || !host.shadowRoot) return null;
+    const items = [...host.shadowRoot.querySelectorAll('.content div[data-index]')];
+    const ok = host.shadowRoot.querySelector('.ok');
+    return items.length && ok ? { items, ok } : null;
+  }
+  const norm = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 
   const findNpc = (name) => (S.list || []).find((e) =>
     !isMob(e) && !isPC(e) && !isWarp(e) && !e.remove_tick &&
@@ -527,7 +546,7 @@
           rt.sent = 0;
         }
       } else if (rt.phase === 'healer') {
-        if (hasBuff(activeBuffs())) { routineNext('warper', t); status('buff recebido, indo ao teleportador'); return; }
+        if (hasBuff(activeBuffs())) { routineNext(CONFIG.enchantEnabled ? 'enchant' : 'warper', t); status(CONFIG.enchantEnabled ? 'buff recebido, indo ao encantador' : 'buff recebido, indo ao teleportador'); return; }
         const b = npcBoxButton(); if (b) b.click();
         const h = findNpc(CONFIG.townHealer);
         if (!h) {
@@ -542,6 +561,34 @@
           rt.lastClick = t;
           const ok = await attackNpc(h);
           log('clique no curandeiro:', ok, entName(h));
+        }
+      } else if (rt.phase === 'enchant') {
+        if (rt.sub !== 'picked') {
+          const menu = npcMenuInfo();
+          if (menu) {
+            const want = norm(CONFIG.enchantElement);
+            const item = menu.items.find((d) => norm(d.textContent).includes(want));
+            if (!item) return routineFail(`opção "${CONFIG.enchantElement}" não está no menu do encantador`);
+            item.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            menu.ok.click();
+            rt.sub = 'picked'; rt.subSince = t; rt.lastOk = t;
+            status(`encantando a arma: ${CONFIG.enchantElement}`);
+            return;
+          }
+          const text = npcBoxButton(false); // texto antes do menu
+          if (text && t - (rt.lastOk || 0) > 800) { rt.lastOk = t; text.click(); return; }
+          const n = findNpc(CONFIG.townEnchanter);
+          if (!n) { if (inPhase > 10000) return routineFail('encantador não encontrado'); return; }
+          if (t - rt.lastClick > 3500) {
+            if (++rt.clicks > 4) return routineFail('o encantador não abriu o menu');
+            rt.lastClick = t; await attackNpc(n);
+          }
+        } else {
+          // depois de escolher: avança textos/confirmações até o diálogo fechar
+          const b = npcBoxButton();
+          if (b && t - (rt.lastOk || 0) > 1200) { rt.lastOk = t; rt.subSince = t; b.click(); return; }
+          if (!b && t - rt.subSince > 1800) { routineNext('warper', t); status('arma encantada, indo ao teleportador'); return; }
+          if (t - rt.phaseSince > 40000) return routineFail('o encantamento não terminou');
         }
       } else if (rt.phase === 'warper') {
         const w = findNpc(CONFIG.townWarper);
@@ -837,6 +884,9 @@
           <label>Tecla do @go 0<input id="tk" readonly></label>
           <label>NPC curandeiro<input id="th" type="text"></label>
           <label>NPC teleportador<input id="tw" type="text"></label>
+          <label>Encantar a arma antes de ir<input type="checkbox" id="ee"></label>
+          <label>Elemento<select id="el"><option>Terra</option><option>Vento</option><option>Água</option><option>Fogo</option><option>Fantasma</option><option>Sombrio</option><option>Sagrado</option></select></label>
+          <label>NPC encantador<input id="en" type="text"></label>
         </div>
         <div class="cfg" id="acfg">
           <div class="t" style="margin:0">Buffs automáticos (uma tecla)</div>
@@ -985,6 +1035,13 @@
       status(b === null ? 'área de buffs não encontrada' : b.length ? 'buffs ativos: ' + b.join(', ') : 'nenhum buff ativo');
     };
     bindKeyInput(root.getElementById('tk'), () => CONFIG.townKey, (v) => { CONFIG.townKey = v; });
+    const ee = root.getElementById('ee'), el = root.getElementById('el'), en = root.getElementById('en');
+    ee.checked = CONFIG.enchantEnabled;
+    el.value = CONFIG.enchantElement;
+    en.value = CONFIG.townEnchanter;
+    ee.addEventListener('change', () => { CONFIG.enchantEnabled = ee.checked; saveSettings(); });
+    el.addEventListener('change', () => { CONFIG.enchantElement = el.value; saveSettings(); });
+    en.addEventListener('change', () => { CONFIG.townEnchanter = en.value.trim() || 'Encantador Elemental'; en.value = CONFIG.townEnchanter; saveSettings(); });
     th.value = CONFIG.townHealer; tw.value = CONFIG.townWarper;
     th.addEventListener('change', () => { CONFIG.townHealer = th.value.trim() || 'Healer'; th.value = CONFIG.townHealer; saveSettings(); });
     tw.addEventListener('change', () => { CONFIG.townWarper = tw.value.trim() || 'Warper'; tw.value = CONFIG.townWarper; saveSettings(); });
