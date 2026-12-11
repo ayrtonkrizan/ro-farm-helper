@@ -33,6 +33,7 @@
     storageEnabled: false,  // na cidade, guarda os itens do inventário no storage
     storageKey: { key: '6', code: 'Digit6', keyCode: 54, alt: true }, // atalho do @storage (Alt+6)
     storageWeightPct: 50,   // só guarda se o peso estiver acima de N%
+    storageGoPct: 90,       // volta à cidade antes do buff acabar se o peso chegar a N% (0 = desligado)
     storageKeep: [],        // nomes de itens que NÃO vão para o storage
     invKey: { key: 'e', code: 'KeyE', keyCode: 69, alt: true },       // abre/fecha o inventário (Alt+E)
     enchantEnabled: false,  // encanta a arma antes de ir ao Warper
@@ -100,6 +101,7 @@
   if (typeof settings.storageEnabled === 'boolean') CONFIG.storageEnabled = settings.storageEnabled;
   if ('storageKey' in settings) CONFIG.storageKey = settings.storageKey;
   if (Number.isFinite(settings.storageWeightPct)) CONFIG.storageWeightPct = settings.storageWeightPct;
+  if (Number.isFinite(settings.storageGoPct)) CONFIG.storageGoPct = settings.storageGoPct;
   if (Array.isArray(settings.storageKeep)) CONFIG.storageKeep = settings.storageKeep.filter((x) => typeof x === 'string' && x);
   if (typeof settings.enchantEnabled === 'boolean') CONFIG.enchantEnabled = settings.enchantEnabled;
   if (typeof settings.enchantElement === 'string' && settings.enchantElement) CONFIG.enchantElement = settings.enchantElement;
@@ -115,7 +117,7 @@
     settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.storageEnabled = CONFIG.storageEnabled; settings.storageKey = CONFIG.storageKey;
-    settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
+    settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
@@ -171,7 +173,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.15.1'; // manter igual ao manifest.json
+  const VERSION = '0.16.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -564,10 +566,21 @@
     !isMob(e) && !isPC(e) && !isWarp(e) && !e.remove_tick &&
     String(entName(e)).toLowerCase().includes(String(name).toLowerCase()));
 
-  function startRoutine(t) {
-    S.rt = { phase: 'go', t0: t, phaseSince: t, sent: 0, tries: 0, retries: 0, clicks: 0, lastClick: 0, busy: false };
+  function startRoutine(t, reason = 'buff') {
+    S.rt = { phase: 'go', t0: t, phaseSince: t, sent: 0, tries: 0, retries: 0, clicks: 0, lastClick: 0, busy: false, reason };
     S.target = null; S.buffMissingSince = 0; S.lastRoutineStart = t;
-    status(`${CONFIG.townBuff} acabou, voltando à cidade`);
+    if (reason === 'weight') S.lastWeightTrip = t;
+    status(reason === 'weight' ? 'peso alto, voltando à cidade para guardar itens' : `${CONFIG.townBuff} acabou, voltando à cidade`);
+  }
+
+  // peso no limite: vai à cidade antes de ficar sobrecarregado (precisa do storage ligado e da tecla do @go)
+  function checkWeightHigh(t) {
+    if (!CONFIG.storageEnabled || !CONFIG.storageGoPct || !CONFIG.townKey) return false;
+    if (t - (S.weightCheckAt || 0) < 2000) return false;
+    S.weightCheckAt = t;
+    if (t - (S.lastWeightTrip || 0) < 5 * 60 * 1000) return false; // evita ficar indo e voltando se a lista de exceções já pesa demais
+    const pct = weightPct();
+    return pct !== null && pct >= CONFIG.storageGoPct;
   }
 
   function routineFail(msg) {
@@ -768,7 +781,7 @@
     const alive = () => S.rt === rt;
     const pct = weightPct();
     if (pct === null) { status('peso não lido (janela de status fechada?), pulando o storage'); await sleep(1500); return; }
-    if (pct < CONFIG.storageWeightPct) { status(`peso ${Math.floor(pct)}% (abaixo de ${CONFIG.storageWeightPct}%), sem storage`); await sleep(800); return; }
+    if (rt.reason !== 'weight' && pct < CONFIG.storageWeightPct) { status(`peso ${Math.floor(pct)}% (abaixo de ${CONFIG.storageWeightPct}%), sem storage`); await sleep(800); return; }
 
     status(`peso ${Math.floor(pct)}%, abrindo o storage`);
     for (let i = 0; i < 3 && !openWindow('Storage'); i++) {
@@ -864,6 +877,7 @@
     const t = now();
     if (S.rt) { await routineStep(t); return; }
     if (checkBuffLost(t)) { startRoutine(t); return; }
+    if (checkWeightHigh(t)) { startRoutine(t, 'weight'); return; }
     if (t < S.castUntil) return;
     if (t < S.waitUntil) return;
 
@@ -1169,6 +1183,7 @@
             <label>Guardar itens no storage<input type="checkbox" id="se"></label>
             <label>Tecla do @storage<input id="sk" readonly></label>
             <label>Guardar se o peso passar de (%)<input id="sw" type="number" min="1" max="99" step="1"></label>
+            <label>Ir à cidade se o peso chegar a (%)<input id="sg" type="number" min="0" max="99" step="1" title="0 = desligado"></label>
             <div class="t">Itens que ficam no inventário (marcados)</div>
             <div class="b" style="margin-top:0"><button class="x" id="sxr">Ler inventário (Alt+E)</button></div>
             <label>Filtrar<input id="sxf" type="text" placeholder="buscar na lista"></label>
@@ -1313,6 +1328,13 @@
       let v = parseInt(sw.value, 10);
       v = Math.min(99, Math.max(1, Number.isFinite(v) ? v : 50));
       sw.value = v; CONFIG.storageWeightPct = v; saveSettings();
+    });
+    const sg = root.getElementById('sg');
+    sg.value = CONFIG.storageGoPct;
+    sg.addEventListener('change', () => {
+      let v = parseInt(sg.value, 10);
+      v = Math.min(99, Math.max(0, Number.isFinite(v) ? v : 90));
+      sg.value = v; CONFIG.storageGoPct = v; saveSettings();
     });
     bindKeyInput(root.getElementById('sk'), () => CONFIG.storageKey, (v) => { CONFIG.storageKey = v; });
 
