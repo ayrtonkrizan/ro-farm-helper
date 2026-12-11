@@ -173,7 +173,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.16.1'; // manter igual ao manifest.json
+  const VERSION = '0.16.2'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -578,7 +578,7 @@
     if (!CONFIG.storageEnabled || !CONFIG.storageGoPct || !CONFIG.townKey) return false;
     if (t - (S.weightCheckAt || 0) < 2000) return false;
     S.weightCheckAt = t;
-    if (t - (S.lastWeightTrip || 0) < 5 * 60 * 1000) return false; // evita ficar indo e voltando se a lista de exceções já pesa demais
+    if (S.lastWeightTrip && t - S.lastWeightTrip < 5 * 60 * 1000) return false; // evita ficar indo e voltando se a lista de exceções já pesa demais
     const pct = weightPct();
     return pct !== null && pct >= CONFIG.storageGoPct;
   }
