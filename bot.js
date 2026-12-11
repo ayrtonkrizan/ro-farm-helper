@@ -171,7 +171,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.15.0'; // manter igual ao manifest.json
+  const VERSION = '0.15.1'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -1099,20 +1099,13 @@
         .e{color:#f88}
         .upd{margin-bottom:8px;padding:6px 8px;border-radius:8px;background:#3a3112;border:1px solid #8a7420;font-size:12px}
         .upd b{color:#ffd54a}
-        .upd code{display:block;margin:4px 0;padding:3px 6px;background:#1b1e25;border-radius:4px;font:11px ui-monospace,monospace;user-select:all}
-        .upd ol{margin:4px 0 0;padding-left:18px;font-size:11px;color:#ddd}
-        .upd .b{margin-top:6px}
+        .upd .how{margin-top:3px;font-size:11px;color:#ddd}
         .ver{color:#777;font-size:10px;margin-top:2px}
       </style>
       <div class="p"><h3 id="drag">RO Farm<span class="sp"></span><button class="hgo" id="go" title="Começar">▶</button><button id="min" title="minimizar">–</button><button id="close" title="fechar">✕</button></h3>
         <div class="upd" id="upd" hidden>
           <div><b>Nova versão <span id="updv"></span></b> disponível (você tem ${VERSION}).</div>
-          <div id="updh" hidden>
-            <ol><li>Na pasta da extensão, rode:<code>git pull</code>(ou o arquivo <i>atualizar.sh</i> / <i>atualizar.bat</i>)</li>
-            <li>Em <i>chrome://extensions</i>, clique em recarregar na extensão.</li>
-            <li>Atualize (F5) a página do jogo.</li></ol>
-          </div>
-          <div class="b"><button class="go" id="updc">Copiar git pull</button><button class="x" id="updm">Como atualizar</button></div>
+          <div class="how">Atualize a pasta com <b>git pull</b> (ou rode <i>atualizar.sh</i> / <i>atualizar.bat</i>), recarregue a extensão em <i>chrome://extensions</i> e dê F5 no jogo.</div>
         </div>
         <div class="full">
         <nav class="tabs" id="tabs">
@@ -1193,11 +1186,6 @@
     root.getElementById('cancel').onclick = () => { scanState = null; root.getElementById('scanbox').hidden = true; };
     root.getElementById('clear').onclick = () => { S.selectedJobs.clear(); saveSettings(); renderList(); if (S.running) stop(); };
     root.getElementById('add').onclick = addPending;
-    root.getElementById('updm').onclick = () => { const h = root.getElementById('updh'); h.hidden = !h.hidden; };
-    root.getElementById('updc').onclick = async () => {
-      try { await navigator.clipboard.writeText('git pull'); status('copiado: git pull'); }
-      catch (_e) { root.getElementById('updh').hidden = false; status('selecione o comando e copie (Ctrl+C)'); }
-    };
     checkUpdate();
     for (const id of ['go', 'close']) root.getElementById(id).addEventListener('pointerdown', (ev) => ev.stopPropagation());
     root.getElementById('tabs').addEventListener('click', (ev) => {
