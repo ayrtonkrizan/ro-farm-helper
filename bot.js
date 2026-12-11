@@ -64,6 +64,8 @@
     lastAttackInfo: '',
     autoBuffs: [],         // [{ name, key, nextTry, tries }] buffs reaplicados sozinhos
     castUntil: 0,
+    supportTimer: null,
+    potNext: { hp: 0, sp: 0 },
     prog: null,            // progresso no alvo atual { gid, hp, pos, t }
     hpFeedSeen: false,     // o servidor já mandou o HP de algum monstro nesta sessão
     rt: null,              // rotina da cidade em andamento
@@ -477,31 +479,35 @@
     return Number.isFinite(v.hp) && Number.isFinite(v.hpMax) ? v : null;
   }
 
-  // POTs: usa a tecla quando HP/SP cai abaixo do percentual. Buffs de tecla única (ex.: Improve
-  // Concentration, Falcon Eyes): quando o ícone some, aperta o atalho; se 3 tentativas não pegarem
-  // (sem SP, sem item), espera 30 s para não ficar apertando à toa.
-  function autoBuffStep(t) {
-    if (!S.autoBuffs.length) return false;
+  // LOOP DE SUPORTE (roda em paralelo ao loop de bater/andar/telar, a cada ~150 ms):
+  //  - POTs: quando HP/SP cai abaixo do percentual, aperta a tecla. Se várias POTs do mesmo tipo
+  //    valem, usa só a de menor percentual (a mais "de emergência") e espera potIntervalMs.
+  //  - Buffs de tecla única (ex.: Improve Concentration, Falcon Eyes): quando o ícone some, aperta o
+  //    atalho; se 3 tentativas não pegarem (sem SP, sem item), espera 30 s para não apertar à toa.
+  function supportStep(t) {
+    if (!S.running || !S.autoBuffs.length) return;
 
-    let vit;
-    for (const ab of S.autoBuffs) {
-      if (ab.kind !== 'hp' && ab.kind !== 'sp') continue;
-      if (vit === undefined) vit = readVitals();
-      if (!vit || t < ab.nextTry) continue;
-      const cur = ab.kind === 'hp' ? vit.hp : vit.sp, max = ab.kind === 'hp' ? vit.hpMax : vit.spMax;
-      if (!(max > 0) || !(cur > 0)) continue; // sem dados ou morto
-      const pct = (cur * 100) / max;
-      if (pct < ab.pct) {
-        pressKey(ab.key);
-        ab.nextTry = t + CONFIG.potIntervalMs;
-        S.castUntil = t + 150;
-        status(`usando ${ab.name} (${Math.floor(pct)}%)`);
-        return true;
+    const pots = S.autoBuffs.filter((a) => a.kind === 'hp' || a.kind === 'sp');
+    if (pots.length) {
+      const vit = readVitals();
+      if (vit) {
+        for (const kind of ['hp', 'sp']) {
+          const cur = vit[kind], max = vit[kind + 'Max'];
+          if (!(max > 0) || !(cur > 0) || t < S.potNext[kind]) continue; // sem dados, morto ou em espera
+          const pct = (cur * 100) / max;
+          const pick = pots.filter((a) => a.kind === kind && pct < a.pct).sort((a, b) => a.pct - b.pct)[0];
+          if (pick) {
+            pressKey(pick.key);
+            S.potNext[kind] = t + CONFIG.potIntervalMs;
+            status(`usando ${pick.name} (${Math.floor(pct)}%)`);
+          }
+        }
       }
     }
 
+    if (S.rt) return; // durante a rotina da cidade não reaplica buffs
     const names = activeBuffs();
-    if (!names || t < S.waitUntil + CONFIG.buffGraceMs) return false;
+    if (!names || t < S.waitUntil + CONFIG.buffGraceMs) return;
     for (const ab of S.autoBuffs) {
       if (ab.kind !== 'buff') continue;
       if (names.some((n) => n.toLowerCase().includes(ab.name.toLowerCase()))) { ab.tries = 0; continue; }
@@ -510,11 +516,10 @@
       ab.tries++;
       ab.nextTry = t + (ab.tries >= 3 ? 30000 : 2500);
       if (ab.tries >= 3) ab.tries = 0;
-      S.castUntil = t + 800; // dá um tempo para a skill sair antes do próximo clique
+      S.castUntil = t + 600; // dá um tempo para a skill sair antes do próximo clique de ataque
       status(`reaplicando ${ab.name}`);
-      return true;
+      return;
     }
-    return false;
   }
 
   // botão do diálogo de NPC, se houver um visível: OK/próximo/fechar do NpcBox (texto) ou
@@ -708,7 +713,6 @@
     if (S.rt) { await routineStep(t); return; }
     if (checkBuffLost(t)) { startRoutine(t); return; }
     if (t < S.castUntil) return;
-    if (autoBuffStep(t)) return;
     if (t < S.waitUntil) return;
 
     // alvo atual
@@ -831,12 +835,15 @@
     S.running = true; S.target = null; S.noTargetSince = 0; S.walkSince = 0; S.blacklist.clear();
     clearInterval(S.timer);
     S.timer = setInterval(() => { tick().catch((e) => console.error('[ROFarm]', e)); }, CONFIG.tickMs);
+    clearInterval(S.supportTimer);
+    S.supportTimer = setInterval(() => { try { supportStep(now()); } catch (e) { console.error('[ROFarm]', e); } }, 150);
     status('rodando');
   }
 
   function stop() {
     S.running = false; S.target = null; S.rt = null; S.buffMissingSince = 0;
     clearInterval(S.timer); S.timer = null;
+    clearInterval(S.supportTimer); S.supportTimer = null;
     status('parado');
   }
 
