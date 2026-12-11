@@ -40,6 +40,7 @@
     radiusCells: 14,        // só considera monstros até essa distância do personagem
     afterWingMs: 1800,      // espera depois de usar a asa (carregar entidades)
     noTargetGraceMs: 700,   // espera um pouco antes de voar (monstro pode estar spawnando)
+    stallMs: 2000,          // sem tirar HP do monstro (nem se mexer) por esse tempo = inalcançável, troca de alvo
     targetTimeoutMs: 15000, // desiste do alvo se não morrer nesse tempo (preso atrás de parede etc.) e, no modo andar, usa a asa
     debug: false,
   };
@@ -63,6 +64,8 @@
     lastAttackInfo: '',
     autoBuffs: [],         // [{ name, key, nextTry, tries }] buffs reaplicados sozinhos
     castUntil: 0,
+    prog: null,            // progresso no alvo atual { gid, hp, pos, t }
+    hpFeedSeen: false,     // o servidor já mandou o HP de algum monstro nesta sessão
     rt: null,              // rotina da cidade em andamento
     buffMissingSince: 0,
     buffHadTime: false,
@@ -76,6 +79,7 @@
   try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (_) { settings = {}; }
   if ('wingKey' in settings) CONFIG.wingKey = settings.wingKey; // null = sem asa
   if (Number.isFinite(settings.walkBeforeWingMs)) CONFIG.walkBeforeWingMs = settings.walkBeforeWingMs;
+  if (Number.isFinite(settings.stallMs)) CONFIG.stallMs = settings.stallMs;
   if (Number.isFinite(settings.targetTimeoutMs)) CONFIG.targetTimeoutMs = settings.targetTimeoutMs;
   if (typeof settings.townEnabled === 'boolean') CONFIG.townEnabled = settings.townEnabled;
   if (typeof settings.townBuff === 'string') CONFIG.townBuff = settings.townBuff;
@@ -102,7 +106,7 @@
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
-    settings.targetTimeoutMs = CONFIG.targetTimeoutMs;
+    settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
     settings.targets = [...S.selectedJobs.values()];
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
   }
@@ -673,6 +677,31 @@
     return out.map((o) => o.e);
   }
 
+  // HP atual do monstro (o servidor manda depois do primeiro golpe), ou null se ainda não se sabe
+  const lifeHp = (e) => (e.life && e.life.hp_max > 0 && e.life.hp >= 0 ? e.life.hp : null);
+
+  // O alvo está "travado"? Progresso = o HP dele caiu, ou o personagem mudou de célula (indo até ele).
+  // Sem progresso por stallMs (2 s), o monstro é inalcançável. Enquanto o servidor nunca mandou HP de
+  // monstro nesta sessão, não dá para medir a queda; aí vale o limite antigo (targetTimeoutMs).
+  function targetStalled(t) {
+    const e = S.target;
+    const hp = lifeHp(e);
+    if (hp !== null) S.hpFeedSeen = true;
+    const me = findPlayer();
+    const pos = me && me.position ? [me.position[0] | 0, me.position[1] | 0] : null;
+    const p = S.prog;
+    if (!p || p.gid !== e.GID) { S.prog = { gid: e.GID, hp, pos, t }; return false; }
+    let progress = false;
+    if (hp !== null) {
+      if (p.hp === null || hp < p.hp) progress = true;
+      p.hp = hp;
+    }
+    if (pos && p.pos && (pos[0] !== p.pos[0] || pos[1] !== p.pos[1])) progress = true;
+    p.pos = pos;
+    if (progress) { p.t = t; return false; }
+    return t - p.t > (S.hpFeedSeen ? CONFIG.stallMs : CONFIG.targetTimeoutMs);
+  }
+
   async function tick() {
     if (!S.running) return;
     const t = now();
@@ -683,7 +712,7 @@
     if (t < S.waitUntil) return;
 
     // alvo atual
-    if (S.target && (isDead(S.target) || t - S.targetSince > CONFIG.targetTimeoutMs)) {
+    if (S.target && (isDead(S.target) || targetStalled(t))) {
       const stuck = !isDead(S.target);
       if (stuck) S.blacklist.set(S.target.GID, t + 30000); // travou: ignora 30s
       S.target = null;
@@ -913,7 +942,7 @@
           <label>Sem monstro na tela
             <select id="mode"><option value="walk">Andar e usar a asa</option><option value="stay">Ficar parado (esperar nascer)</option></select></label>
           <label id="wkl">Tecla da asa de mosca<input id="wk" readonly></label>
-          <label>Segundos no mesmo monstro antes de telar<input id="tt" type="number" min="1" max="120" step="1"></label>
+          <label>Segundos sem tirar HP antes de trocar de alvo<input id="tt" type="number" min="1" max="30" step="0.5"></label>
           <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
         </div>
         <div class="cfg" id="tcfg">
@@ -1118,13 +1147,13 @@
     ws.value = CONFIG.walkBeforeWingMs / 1000;
 
     const tt = root.getElementById('tt');
-    tt.value = CONFIG.targetTimeoutMs / 1000;
+    tt.value = CONFIG.stallMs / 1000;
     tt.addEventListener('change', () => {
       let v = parseFloat(tt.value);
-      if (!Number.isFinite(v)) v = 15;
-      v = Math.min(120, Math.max(1, v));
+      if (!Number.isFinite(v)) v = 2;
+      v = Math.min(30, Math.max(1, v));
       tt.value = v;
-      CONFIG.targetTimeoutMs = v * 1000;
+      CONFIG.stallMs = v * 1000;
       saveSettings();
     });
 
