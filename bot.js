@@ -30,6 +30,11 @@
     townBuff: 'Blessing',   // nome do buff monitorado (como aparece ao passar o mouse no ícone)
     townKey: { key: '5', code: 'Digit5', keyCode: 53, alt: true }, // atalho do @go 0 (Alt+5)
     townHealer: 'Healer',   // nome do NPC que dá o buff (basta clicar)
+    storageEnabled: false,  // na cidade, guarda os itens do inventário no storage
+    storageKey: { key: '6', code: 'Digit6', keyCode: 54, alt: true }, // atalho do @storage (Alt+6)
+    storageWeightPct: 50,   // só guarda se o peso estiver acima de N%
+    storageKeep: [],        // nomes de itens que NÃO vão para o storage
+    invKey: { key: 'e', code: 'KeyE', keyCode: 69, alt: true },       // abre/fecha o inventário (Alt+E)
     enchantEnabled: false,  // encanta a arma antes de ir ao Warper
     enchantElement: 'Sagrado', // Terra, Vento, Água, Fogo, Fantasma, Sombrio ou Sagrado
     townEnchanter: 'Encantador Elemental',
@@ -92,6 +97,10 @@
       .map((x) => ({ kind: x.kind === 'hp' || x.kind === 'sp' ? x.kind : 'buff', name: x.name, key: x.key,
         pct: Number.isFinite(x.pct) ? x.pct : 50, nextTry: 0, tries: 0 }));
   }
+  if (typeof settings.storageEnabled === 'boolean') CONFIG.storageEnabled = settings.storageEnabled;
+  if ('storageKey' in settings) CONFIG.storageKey = settings.storageKey;
+  if (Number.isFinite(settings.storageWeightPct)) CONFIG.storageWeightPct = settings.storageWeightPct;
+  if (Array.isArray(settings.storageKeep)) CONFIG.storageKeep = settings.storageKeep.filter((x) => typeof x === 'string' && x);
   if (typeof settings.enchantEnabled === 'boolean') CONFIG.enchantEnabled = settings.enchantEnabled;
   if (typeof settings.enchantElement === 'string' && settings.enchantElement) CONFIG.enchantElement = settings.enchantElement;
   if (typeof settings.townEnchanter === 'string' && settings.townEnchanter) CONFIG.townEnchanter = settings.townEnchanter;
@@ -105,6 +114,8 @@
     settings.whenIdle = CONFIG.whenIdle;
     settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
+    settings.storageEnabled = CONFIG.storageEnabled; settings.storageKey = CONFIG.storageKey;
+    settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
@@ -589,11 +600,19 @@
       if (rt.phase === 'go') {
         // aperta o atalho do @go 0 e espera o Healer aparecer (mapa novo carregado)
         if (!rt.sent) { pressKey(CONFIG.townKey); rt.sent = t; return; }
-        if (findNpc(CONFIG.townHealer) && t - rt.sent > 4000) { routineNext('healer', t); status('indo ao curandeiro'); return; }
+        if (findNpc(CONFIG.townHealer) && t - rt.sent > 4000) {
+          routineNext(CONFIG.storageEnabled ? 'storage' : 'healer', t);
+          status(CONFIG.storageEnabled ? 'chegou na cidade, conferindo o peso' : 'indo ao curandeiro');
+          return;
+        }
         if (t - rt.sent > 15000) {
           if (++rt.tries > 2) return routineFail('não chegou na cidade (confira o atalho do @go 0 e o nome do curandeiro)');
           rt.sent = 0;
         }
+      } else if (rt.phase === 'storage') {
+        try { await runStorage(rt); } catch (err) { console.error('[ROFarm] storage', err); }
+        if (S.rt !== rt) return;
+        routineNext('healer', now()); status('indo ao curandeiro');
       } else if (rt.phase === 'healer') {
         if (hasBuff(activeBuffs())) { routineNext(CONFIG.enchantEnabled ? 'enchant' : 'warper', t); status(CONFIG.enchantEnabled ? 'buff recebido, indo ao encantador' : 'buff recebido, indo ao teleportador'); return; }
         const b = npcBoxButton(); if (b) b.click();
@@ -662,6 +681,115 @@
         }
       }
     } finally { if (S.rt === rt) rt.busy = false; }
+  }
+
+  // ----------------------------------------------------------------- storage
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function waitFor(fn, ms, step = 100) {
+    const t0 = performance.now();
+    while (performance.now() - t0 < ms) { const v = fn(); if (v) return v; await sleep(step); }
+    return fn();
+  }
+  // janela do roBrowser aberta (o host tem o id do componente)
+  const openWindow = (id) => {
+    const h = document.getElementById(id);
+    return h && h.isConnected && h.style.display !== 'none' && h.shadowRoot ? h : null;
+  };
+
+  // peso atual em % (a janela de status mostra peso/10 e máximo/10)
+  function weightPct() {
+    readVitals(); // localiza a janela de status
+    if (!vitalsRoot) return null;
+    const v = parseInt((vitalsRoot.querySelector('.weight_value') || {}).textContent, 10);
+    const m = parseInt((vitalsRoot.querySelector('.weight_total') || {}).textContent, 10);
+    return Number.isFinite(v) && m > 0 ? (v * 100) / m : null;
+  }
+
+  const invItemEls = (root) => [...root.querySelectorAll('.container .content .item')];
+
+  // nome do item: passa o mouse por cima e lê a legenda ("Nome: 12 ea")
+  async function itemName(root, el) {
+    el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
+    await sleep(40);
+    const ov = root.querySelector('.overlay');
+    const txt = ov && ov.style.display !== 'none' ? ov.textContent.trim() : '';
+    el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, composed: true }));
+    return txt.replace(/:\s*[\d.,]+\s*(ea|Quantity)?\s*$/i, '').trim();
+  }
+
+  async function selectInvTab(root, tab) {
+    const b = root.querySelector(`[data-tab="${tab}"]`);
+    if (b) { b.click(); await sleep(400); }
+  }
+
+  // Lê os nomes dos itens do inventário (abas usáveis, etc e equipamentos) para escolher as exceções.
+  async function scanInventoryNames() {
+    const host = openWindow('Inventory');
+    if (!host) return null;
+    const names = new Set();
+    for (const tab of ['item', 'etc', 'equip']) {
+      await selectInvTab(host.shadowRoot, tab);
+      for (const el of invItemEls(host.shadowRoot)) {
+        const n = await itemName(host.shadowRoot, el);
+        if (n) names.add(n);
+      }
+    }
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }
+
+  // Abre o storage, guarda tudo que não está na lista de exceções (Alt+clique direito no item é o
+  // atalho do próprio roBrowser para mandar a pilha inteira ao storage) e fecha.
+  async function runStorage(rt) {
+    const alive = () => S.rt === rt;
+    const pct = weightPct();
+    if (pct === null) { status('peso não lido (janela de status fechada?), pulando o storage'); await sleep(1500); return; }
+    if (pct < CONFIG.storageWeightPct) { status(`peso ${Math.floor(pct)}% (abaixo de ${CONFIG.storageWeightPct}%), sem storage`); await sleep(800); return; }
+
+    status(`peso ${Math.floor(pct)}%, abrindo o storage`);
+    for (let i = 0; i < 3 && !openWindow('Storage'); i++) {
+      pressKey(CONFIG.storageKey);
+      await waitFor(() => openWindow('Storage'), 4000);
+      if (!alive()) return;
+    }
+    if (!openWindow('Storage')) { status('storage não abriu, seguindo'); await sleep(1500); return; }
+
+    let openedInv = false;
+    if (!openWindow('Inventory')) {
+      pressKey(CONFIG.invKey);
+      openedInv = !!(await waitFor(() => openWindow('Inventory'), 3000));
+    }
+    const inv = openWindow('Inventory');
+    if (!inv) { status('inventário não abriu, seguindo'); }
+    else {
+      const root = inv.shadowRoot;
+      const keep = CONFIG.storageKeep.map(norm);
+      let moved = 0, kept = 0;
+      for (const tab of ['item', 'etc', 'equip']) {
+        if (!alive()) return;
+        await selectInvTab(root, tab);
+        for (const idx of invItemEls(root).map((e) => e.getAttribute('data-index'))) {
+          if (!alive()) return;
+          const sel = `.container .content .item[data-index="${idx}"]`;
+          const el = root.querySelector(sel);
+          if (!el) continue;
+          const name = await itemName(root, el);
+          if (!name || keep.some((k) => norm(name).includes(k))) { kept++; continue; }
+          status(`guardando: ${name}`);
+          el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: true, altKey: true, button: 2, view: window }));
+          if (await waitFor(() => !root.querySelector(sel), 1500)) moved++;
+          await sleep(120);
+        }
+      }
+      status(`storage: ${moved} item(ns) guardado(s), ${kept} mantido(s)`);
+    }
+
+    // fecha o storage (o servidor só libera os NPCs depois disso) e o inventário, se fomos nós que abrimos
+    const st = openWindow('Storage');
+    const closeBtn = st && (st.shadowRoot.querySelector('.footer .close') || st.shadowRoot.querySelector('.close'));
+    if (closeBtn) closeBtn.click();
+    await sleep(600);
+    if (openedInv && openWindow('Inventory')) pressKey(CONFIG.invKey);
+    await sleep(600);
   }
 
   // --------------------------------------------------------------- bot loop
@@ -964,6 +1092,17 @@
           <label>Elemento<select id="el"><option>Terra</option><option>Vento</option><option>Água</option><option>Fogo</option><option>Fantasma</option><option>Sombrio</option><option>Sagrado</option></select></label>
           <label>NPC encantador<input id="en" type="text"></label>
         </div>
+        <div class="cfg" id="scfg">
+          <div class="t" style="margin:0">Storage na cidade</div>
+          <label>Guardar itens no storage<input type="checkbox" id="se"></label>
+          <label>Tecla do @storage<input id="sk" readonly></label>
+          <label>Guardar se o peso passar de (%)<input id="sw" type="number" min="1" max="99" step="1"></label>
+          <div class="t" style="margin:4px 0 0">Itens que ficam no inventário</div>
+          <div class="l" id="sxlist"></div>
+          <label>Item<input id="sx" type="text" list="sxdl" placeholder="nome do item"></label>
+          <datalist id="sxdl"></datalist>
+          <div class="b"><button class="x" id="sxr">Ler inventário</button><button class="go" id="sxa">Adicionar</button></div>
+        </div>
         <div class="cfg" id="acfg">
           <div class="t" style="margin:0">Buffs e POTs automáticos (uma tecla)</div>
           <div class="l" id="ablist"></div>
@@ -996,6 +1135,7 @@
     setupConfigUI();
     setupTownUI();
     setupAutoBuffUI();
+    setupStorageUI();
     setupDrag();
     renderList();
     (document.body || document.documentElement).appendChild(host);
@@ -1057,6 +1197,46 @@
       saveSettings();
       input.blur();
     });
+  }
+
+  function setupStorageUI() {
+    const se = root.getElementById('se'), sw = root.getElementById('sw'), list = root.getElementById('sxlist');
+    const sx = root.getElementById('sx'), dl = root.getElementById('sxdl');
+    se.checked = CONFIG.storageEnabled;
+    se.addEventListener('change', () => { CONFIG.storageEnabled = se.checked; saveSettings(); });
+    sw.value = CONFIG.storageWeightPct;
+    sw.addEventListener('change', () => {
+      let v = parseInt(sw.value, 10);
+      v = Math.min(99, Math.max(1, Number.isFinite(v) ? v : 50));
+      sw.value = v; CONFIG.storageWeightPct = v; saveSettings();
+    });
+    bindKeyInput(root.getElementById('sk'), () => CONFIG.storageKey, (v) => { CONFIG.storageKey = v; });
+
+    const render = () => {
+      if (!CONFIG.storageKeep.length) { list.innerHTML = '<div class="empty">(vazia: TUDO vai para o storage)</div>'; return; }
+      list.replaceChildren();
+      for (const name of CONFIG.storageKeep) {
+        const row = document.createElement('div'); row.className = 'it';
+        row.innerHTML = '<div class="nm"><span></span></div><button title="remover">×</button>';
+        row.querySelector('span').textContent = name;
+        row.querySelector('button').onclick = () => { CONFIG.storageKeep = CONFIG.storageKeep.filter((x) => x !== name); saveSettings(); render(); };
+        list.appendChild(row);
+      }
+    };
+    root.getElementById('sxr').onclick = async () => {
+      status('lendo o inventário…');
+      const names = await scanInventoryNames();
+      if (!names) { status('abra o inventário (Alt+E) e clique de novo'); return; }
+      dl.replaceChildren(...names.map((n) => { const o = document.createElement('option'); o.value = n; return o; }));
+      status(`${names.length} item(ns) lido(s): digite ou escolha no campo Item`);
+    };
+    root.getElementById('sxa').onclick = () => {
+      const name = sx.value.trim();
+      if (!name) { status('digite ou escolha o nome do item'); return; }
+      if (!CONFIG.storageKeep.some((x) => norm(x) === norm(name))) CONFIG.storageKeep.push(name);
+      sx.value = ''; saveSettings(); render();
+    };
+    render();
   }
 
   function setupAutoBuffUI() {
@@ -1144,7 +1324,7 @@
 
   function setupConfigUI() {
     // o jogo não pode receber as teclas digitadas aqui
-    for (const id of ['cfg', 'tcfg', 'acfg']) {
+    for (const id of ['cfg', 'tcfg', 'acfg', 'scfg']) {
       const box = root.getElementById(id);
       for (const t of ['keydown', 'keyup', 'keypress']) box.addEventListener(t, (ev) => ev.stopPropagation());
     }
@@ -1300,7 +1480,7 @@
 
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
-    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals,
+    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals, weightPct, scanInventoryNames,
     // __ROFARM__.sent() mostra os últimos opcodes enviados ao servidor (0x90 = clique em NPC)
     sent() { return wsSent.slice(-30).map((x) => ({ op: '0x' + x.op.toString(16), ha_ms: Math.round(performance.now() - x.t) })); },
     // __ROFARM__.npcs() lista os NPCs conhecidos (nome, job, célula, retângulo na tela) para diagnóstico
