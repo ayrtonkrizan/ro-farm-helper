@@ -173,7 +173,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.16.0'; // manter igual ao manifest.json
+  const VERSION = '0.16.1'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -616,8 +616,8 @@
         // aperta o atalho do @go 0 e espera o Healer aparecer (mapa novo carregado)
         if (!rt.sent) { pressKey(CONFIG.townKey); rt.sent = t; return; }
         if (findNpc(CONFIG.townHealer) && t - rt.sent > 4000) {
-          routineNext(CONFIG.storageEnabled ? 'storage' : 'healer', t);
-          status(CONFIG.storageEnabled ? 'chegou na cidade, conferindo o peso' : 'indo ao curandeiro');
+          routineNext('healer', t);
+          status('indo ao curandeiro');
           return;
         }
         if (t - rt.sent > 15000) {
@@ -627,9 +627,16 @@
       } else if (rt.phase === 'storage') {
         try { await runStorage(rt); } catch (err) { console.error('[ROFarm] storage', err); }
         if (S.rt !== rt) return;
-        routineNext('healer', now()); status('indo ao curandeiro');
+        const nx = CONFIG.enchantEnabled ? 'enchant' : 'warper';
+        routineNext(nx, now()); status(nx === 'enchant' ? 'indo ao encantador' : 'indo ao teleportador');
       } else if (rt.phase === 'healer') {
-        if (hasBuff(activeBuffs())) { routineNext(CONFIG.enchantEnabled ? 'enchant' : 'warper', t); status(CONFIG.enchantEnabled ? 'buff recebido, indo ao encantador' : 'buff recebido, indo ao teleportador'); return; }
+        if (hasBuff(activeBuffs())) {
+          // o Healer faz os drops de equipamento aparecerem no inventário, então o storage vem depois dele
+          const nx = CONFIG.storageEnabled ? 'storage' : CONFIG.enchantEnabled ? 'enchant' : 'warper';
+          routineNext(nx, t);
+          status(nx === 'storage' ? 'buff recebido, conferindo o peso' : nx === 'enchant' ? 'buff recebido, indo ao encantador' : 'buff recebido, indo ao teleportador');
+          return;
+        }
         const b = npcBoxButton(); if (b) b.click();
         const h = findNpc(CONFIG.townHealer);
         if (!h) {
