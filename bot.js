@@ -728,51 +728,36 @@
     return txt.replace(/:\s*[\d.,]+\s*(ea|Quantity)?\s*$/i, '').trim();
   }
 
+  // As abas do inventário trocam no 'mousedown' (um click sozinho não faz nada)
   async function selectInvTab(root, tab) {
-    const b = root.querySelector(`[data-tab="${tab}"]`);
-    if (b) { b.click(); await sleep(400); }
+    const b = root.querySelector(`.tabs [data-tab="${tab}"]`) || root.querySelector(`[data-tab="${tab}"]`);
+    if (!b) return false;
+    b.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, button: 0, view: window }));
+    await sleep(400);
+    return true;
   }
 
-  // Lê os nomes dos itens do inventário (passando o mouse em cada um) e do storage (o nome já está na
-  // tela). Abre as janelas que estiverem fechadas e fecha de novo só as que foram abertas aqui.
+  // Lê os nomes dos itens do inventário (Alt+E), em todas as abas, passando o mouse em cada um.
+  // Abre a janela se estiver fechada e fecha de novo só se foi aberta aqui.
   async function readItemLists() {
-    const res = { inv: new Set(), sto: new Set() };
-    let openedInv = false, openedSto = false;
-
+    const names = new Set();
+    let openedInv = false;
     if (!openWindow('Inventory')) {
       pressKey(CONFIG.invKey);
       openedInv = !!(await waitFor(() => openWindow('Inventory'), 3000));
     }
     const inv = openWindow('Inventory');
     if (inv) {
-      for (const tab of ['item', 'etc', 'equip']) {
+      for (const tab of ['item', 'equip', 'etc']) {
         await selectInvTab(inv.shadowRoot, tab);
         for (const el of invItemEls(inv.shadowRoot)) {
           const n = await itemName(inv.shadowRoot, el);
-          if (n) res.inv.add(n);
+          if (n) names.add(n);
         }
       }
     }
-
-    if (!openWindow('Storage') && CONFIG.storageKey) {
-      pressKey(CONFIG.storageKey);
-      openedSto = !!(await waitFor(() => openWindow('Storage'), 4000));
-    }
-    const sto = openWindow('Storage');
-    if (sto) {
-      for (const tab of ['item', 'etc', 'equip']) {
-        const b = sto.shadowRoot.querySelector(`[data-tab="${tab}"]`);
-        if (b) { b.click(); await sleep(400); }
-        for (const el of sto.shadowRoot.querySelectorAll('.container .content .item .name')) {
-          const n = el.textContent.trim();
-          if (n) res.sto.add(n);
-        }
-      }
-    }
-
-    if (openedSto) { closeStorageWindow(); await sleep(500); }
     if (openedInv && openWindow('Inventory')) pressKey(CONFIG.invKey);
-    return { inv: [...res.inv], sto: [...res.sto], haveInv: !!inv, haveSto: !!sto };
+    return { inv: [...names], haveInv: !!inv };
   }
 
   // Abre o storage, guarda tudo que não está na lista de exceções (Alt+clique direito no item é o
@@ -1175,7 +1160,7 @@
             <label>Tecla do @storage<input id="sk" readonly></label>
             <label>Guardar se o peso passar de (%)<input id="sw" type="number" min="1" max="99" step="1"></label>
             <div class="t">Itens que ficam no inventário (marcados)</div>
-            <div class="b" style="margin-top:0"><button class="x" id="sxr">Ler inventário e storage</button></div>
+            <div class="b" style="margin-top:0"><button class="x" id="sxr">Ler inventário (Alt+E)</button></div>
             <label>Filtrar<input id="sxf" type="text" placeholder="buscar na lista"></label>
             <div class="l" id="sxlist" style="max-height:260px"></div>
           </div>
@@ -1285,7 +1270,7 @@
   function setupStorageUI() {
     const se = root.getElementById('se'), sw = root.getElementById('sw'), list = root.getElementById('sxlist');
     const filter = root.getElementById('sxf');
-    let seen = new Map(); // nome -> 'inventário' | 'storage' | 'inventário e storage' (última leitura)
+    let seen = new Set(); // nomes lidos do inventário na última leitura
     se.checked = CONFIG.storageEnabled;
     se.addEventListener('change', () => { CONFIG.storageEnabled = se.checked; saveSettings(); });
     sw.value = CONFIG.storageWeightPct;
@@ -1298,19 +1283,18 @@
 
     // lista de itens com caixa de marcar: marcado = fica no inventário (exceção)
     const render = () => {
-      const names = [...new Set([...CONFIG.storageKeep, ...seen.keys()])].sort((a, b) => a.localeCompare(b));
+      const names = [...new Set([...CONFIG.storageKeep, ...seen])].sort((a, b) => a.localeCompare(b));
       const q = norm(filter.value);
       const shown = names.filter((n) => !q || norm(n).includes(q));
-      if (!names.length) { list.innerHTML = '<div class="empty">(vazia: TUDO vai para o storage) clique em "Ler inventário e storage"</div>'; return; }
+      if (!names.length) { list.innerHTML = '<div class="empty">(vazia: TUDO vai para o storage) clique em "Ler inventário"</div>'; return; }
       if (!shown.length) { list.innerHTML = '<div class="empty">nenhum item com esse filtro</div>'; return; }
       list.replaceChildren();
       for (const name of shown) {
         const row = document.createElement('label'); row.className = 'ck';
-        row.innerHTML = '<input type="checkbox"><span class="nm"></span><small></small>';
+        row.innerHTML = '<input type="checkbox"><span class="nm"></span>';
         const box = row.querySelector('input');
         box.checked = CONFIG.storageKeep.some((x) => norm(x) === norm(name));
         row.querySelector('.nm').textContent = name;
-        row.querySelector('small').textContent = seen.get(name) || '';
         box.addEventListener('change', () => {
           CONFIG.storageKeep = CONFIG.storageKeep.filter((x) => norm(x) !== norm(name));
           if (box.checked) CONFIG.storageKeep.push(name);
@@ -1322,13 +1306,11 @@
     filter.addEventListener('input', render);
     root.getElementById('sxr').onclick = async () => {
       if (S.running) { status('pare o bot antes de ler o inventário'); return; }
-      status('lendo inventário e storage…');
+      status('lendo o inventário…');
       const r = await readItemLists();
-      if (!r.haveInv && !r.haveSto) { status('não consegui abrir o inventário (confira o atalho Alt+E) nem o storage'); return; }
-      seen = new Map();
-      for (const n of r.inv) seen.set(n, 'inventário');
-      for (const n of r.sto) seen.set(n, seen.has(n) ? 'inventário e storage' : 'storage');
-      status(`${r.inv.length} item(ns) no inventário, ${r.sto.length} no storage` + (r.haveSto ? '' : ' (storage não abriu: confira a tecla)'));
+      if (!r.haveInv) { status('não consegui abrir o inventário (confira o atalho Alt+E)'); return; }
+      seen = new Set(r.inv);
+      status(`${r.inv.length} item(ns) no inventário: marque os que devem ficar`);
       render();
     };
     render();
