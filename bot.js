@@ -34,6 +34,7 @@
     enchantElement: 'Sagrado', // Terra, Vento, Água, Fogo, Fantasma, Sombrio ou Sagrado
     townEnchanter: 'Encantador Elemental',
     townWarper: 'Warper',   // nome do NPC que teleporta (clicar e depois OK)
+    potIntervalMs: 800,     // intervalo mínimo entre usos da mesma POT
     buffMissingMs: 0,       // buff ausente por esse tempo = acabou (0 = na hora)
     buffGraceMs: 6000,      // espera depois de teleportar antes de olhar os buffs
     radiusCells: 14,        // só considera monstros até essa distância do personagem
@@ -83,7 +84,8 @@
   if (typeof settings.townWarper === 'string' && settings.townWarper) CONFIG.townWarper = settings.townWarper;
   if (Array.isArray(settings.autoBuffs)) {
     S.autoBuffs = settings.autoBuffs.filter((x) => x && typeof x.name === 'string' && x.key)
-      .map((x) => ({ name: x.name, key: x.key, nextTry: 0, tries: 0 }));
+      .map((x) => ({ kind: x.kind === 'hp' || x.kind === 'sp' ? x.kind : 'buff', name: x.name, key: x.key,
+        pct: Number.isFinite(x.pct) ? x.pct : 50, nextTry: 0, tries: 0 }));
   }
   if (typeof settings.enchantEnabled === 'boolean') CONFIG.enchantEnabled = settings.enchantEnabled;
   if (typeof settings.enchantElement === 'string' && settings.enchantElement) CONFIG.enchantElement = settings.enchantElement;
@@ -97,7 +99,7 @@
     settings.walkBeforeWingMs = CONFIG.walkBeforeWingMs;
     settings.whenIdle = CONFIG.whenIdle;
     settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
-    settings.autoBuffs = S.autoBuffs.map(({ name, key }) => ({ name, key }));
+    settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs;
@@ -453,14 +455,51 @@
     return t - S.buffMissingSince >= CONFIG.buffMissingMs;
   }
 
-  // Reaplica buffs de skills de "tecla única" (ex.: Improve Concentration, Falcon Eyes): quando o
-  // ícone do buff não está na tela, aperta o atalho dele. Se não pegar (sem SP, sem item), tenta
-  // 3 vezes e espera 30 s para não ficar apertando à toa.
+  // HP/SP atuais lidos da janela de status (BasicInfo) do roBrowser, ou null se não estiver na tela
+  let vitalsRoot = null, vitalsTry = 0;
+  function readVitals() {
+    if (!vitalsRoot || !vitalsRoot.host.isConnected) {
+      vitalsRoot = null;
+      if (performance.now() - vitalsTry < 3000) return null; // não varre a página toda a cada tick
+      vitalsTry = performance.now();
+      const cands = [document.getElementById('BasicInfo'), ...document.querySelectorAll('div')];
+      for (const h of cands) {
+        if (h && h.shadowRoot && h.shadowRoot.querySelector('.hp_value')) { vitalsRoot = h.shadowRoot; break; }
+      }
+      if (!vitalsRoot) return null;
+    }
+    const num = (sel) => parseInt((vitalsRoot.querySelector(sel) || {}).textContent, 10);
+    const v = { hp: num('.hp_value'), hpMax: num('.hp_max_value'), sp: num('.sp_value'), spMax: num('.sp_max_value') };
+    return Number.isFinite(v.hp) && Number.isFinite(v.hpMax) ? v : null;
+  }
+
+  // POTs: usa a tecla quando HP/SP cai abaixo do percentual. Buffs de tecla única (ex.: Improve
+  // Concentration, Falcon Eyes): quando o ícone some, aperta o atalho; se 3 tentativas não pegarem
+  // (sem SP, sem item), espera 30 s para não ficar apertando à toa.
   function autoBuffStep(t) {
     if (!S.autoBuffs.length) return false;
+
+    let vit;
+    for (const ab of S.autoBuffs) {
+      if (ab.kind !== 'hp' && ab.kind !== 'sp') continue;
+      if (vit === undefined) vit = readVitals();
+      if (!vit || t < ab.nextTry) continue;
+      const cur = ab.kind === 'hp' ? vit.hp : vit.sp, max = ab.kind === 'hp' ? vit.hpMax : vit.spMax;
+      if (!(max > 0) || !(cur > 0)) continue; // sem dados ou morto
+      const pct = (cur * 100) / max;
+      if (pct < ab.pct) {
+        pressKey(ab.key);
+        ab.nextTry = t + CONFIG.potIntervalMs;
+        S.castUntil = t + 150;
+        status(`usando ${ab.name} (${Math.floor(pct)}%)`);
+        return true;
+      }
+    }
+
     const names = activeBuffs();
     if (!names || t < S.waitUntil + CONFIG.buffGraceMs) return false;
     for (const ab of S.autoBuffs) {
+      if (ab.kind !== 'buff') continue;
       if (names.some((n) => n.toLowerCase().includes(ab.name.toLowerCase()))) { ab.tries = 0; continue; }
       if (t < ab.nextTry) continue;
       pressKey(ab.key);
@@ -889,9 +928,10 @@
           <label>NPC encantador<input id="en" type="text"></label>
         </div>
         <div class="cfg" id="acfg">
-          <div class="t" style="margin:0">Buffs automáticos (uma tecla)</div>
+          <div class="t" style="margin:0">Buffs e POTs automáticos (uma tecla)</div>
           <div class="l" id="ablist"></div>
-          <label>Buff<select id="abn"></select></label>
+          <label>Buff / POT<select id="abn"></select></label>
+          <label id="abpl">Usar POT abaixo de (%)<input id="abp" type="number" min="1" max="99" step="1" value="50"></label>
           <label>Tecla do atalho<input id="abk" readonly></label>
           <div class="b"><button class="x" id="abr">Ver buffs ativos</button><button class="go" id="aba">Adicionar</button></div>
         </div>
@@ -984,7 +1024,10 @@
 
   function setupAutoBuffUI() {
     const list = root.getElementById('ablist'), sel = root.getElementById('abn');
+    const pctIn = root.getElementById('abp'), pctRow = root.getElementById('abpl');
     let key = null;
+    const isPot = () => sel.value === '__hp' || sel.value === '__sp';
+    const syncPct = () => { pctRow.classList.toggle('dis', !isPot()); pctIn.disabled = !isPot(); };
     const render = () => {
       if (!S.autoBuffs.length) { list.innerHTML = '<div class="empty">(nenhum)</div>'; return; }
       list.replaceChildren();
@@ -992,15 +1035,20 @@
         const row = document.createElement('div'); row.className = 'it';
         row.innerHTML = '<div class="nm"><span></span><small></small></div><button title="remover">×</button>';
         row.querySelector('span').textContent = ab.name;
-        row.querySelector('small').textContent = 'tecla ' + keyLabel(ab.key);
+        row.querySelector('small').textContent = 'tecla ' + keyLabel(ab.key) + (ab.kind === 'buff' ? '' : ` · abaixo de ${ab.pct}%`);
         row.querySelector('button').onclick = () => { S.autoBuffs = S.autoBuffs.filter((x) => x !== ab); saveSettings(); render(); };
         list.appendChild(row);
       }
     };
     const fill = () => {
+      const prev = sel.value;
       const names = [...new Set((activeBuffs() || []).filter((n) => n && n !== '(sem nome)'))];
-      sel.replaceChildren(...names.map((n) => { const o = document.createElement('option'); o.value = o.textContent = n; return o; }));
+      const opts = [['__hp', 'POT de HP'], ['__sp', 'POT de SP'], ...names.map((n) => [n, n])];
+      sel.replaceChildren(...opts.map(([v, t]) => { const o = document.createElement('option'); o.value = v; o.textContent = t; return o; }));
+      if (opts.some(([v]) => v === prev)) sel.value = prev;
+      syncPct();
     };
+    sel.addEventListener('change', syncPct);
     bindKeyInput(root.getElementById('abk'), () => key, (v) => { key = v; });
     root.getElementById('abr').onclick = () => {
       const b = activeBuffs();
@@ -1008,11 +1056,21 @@
       status(b === null ? 'área de buffs não encontrada' : b.length ? 'buffs ativos: ' + b.join(', ') : 'nenhum buff ativo (use a skill uma vez e clique de novo)');
     };
     root.getElementById('aba').onclick = () => {
-      if (!sel.value || !key) { status('escolha um buff ativo e a tecla do atalho'); return; }
-      S.autoBuffs = S.autoBuffs.filter((x) => x.name !== sel.value);
-      S.autoBuffs.push({ name: sel.value, key, nextTry: 0, tries: 0 });
+      if (!sel.value || !key) { status('escolha o buff/POT e a tecla do atalho'); return; }
+      if (isPot()) {
+        const kind = sel.value === '__hp' ? 'hp' : 'sp';
+        let pct = parseInt(pctIn.value, 10);
+        pct = Math.min(99, Math.max(1, Number.isFinite(pct) ? pct : 50));
+        pctIn.value = pct;
+        S.autoBuffs = S.autoBuffs.filter((x) => !(x.kind === kind && x.key.code === key.code && !!x.key.alt === !!key.alt && !!x.key.ctrl === !!key.ctrl && !!x.key.shift === !!key.shift));
+        S.autoBuffs.push({ kind, name: kind === 'hp' ? 'POT de HP' : 'POT de SP', key, pct, nextTry: 0, tries: 0 });
+        status(`POT de ${kind.toUpperCase()}: ${keyLabel(key)} abaixo de ${pct}%`);
+      } else {
+        S.autoBuffs = S.autoBuffs.filter((x) => !(x.kind === 'buff' && x.name === sel.value));
+        S.autoBuffs.push({ kind: 'buff', name: sel.value, key, pct: 50, nextTry: 0, tries: 0 });
+        status(`${sel.value}: reaplicar com ${keyLabel(key)}`);
+      }
       saveSettings(); render();
-      status(`${sel.value}: reaplicar com ${keyLabel(key)}`);
     };
     fill(); render();
   }
@@ -1205,7 +1263,7 @@
 
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
-    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs,
+    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals,
     // __ROFARM__.sent() mostra os últimos opcodes enviados ao servidor (0x90 = clique em NPC)
     sent() { return wsSent.slice(-30).map((x) => ({ op: '0x' + x.op.toString(16), ha_ms: Math.round(performance.now() - x.t) })); },
     // __ROFARM__.npcs() lista os NPCs conhecidos (nome, job, célula, retângulo na tela) para diagnóstico
