@@ -171,6 +171,8 @@
   };
 
   // ---------------------------------------------------------------- helpers
+  const VERSION = '0.15.0'; // manter igual ao manifest.json
+  const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
 
@@ -1095,8 +1097,23 @@
         .go{background:#4caf50;color:#fff}.x{background:#555;color:#fff}
         .s{margin-top:8px;font-size:11px;color:#aaa;word-break:break-word}
         .e{color:#f88}
+        .upd{margin-bottom:8px;padding:6px 8px;border-radius:8px;background:#3a3112;border:1px solid #8a7420;font-size:12px}
+        .upd b{color:#ffd54a}
+        .upd code{display:block;margin:4px 0;padding:3px 6px;background:#1b1e25;border-radius:4px;font:11px ui-monospace,monospace;user-select:all}
+        .upd ol{margin:4px 0 0;padding-left:18px;font-size:11px;color:#ddd}
+        .upd .b{margin-top:6px}
+        .ver{color:#777;font-size:10px;margin-top:2px}
       </style>
       <div class="p"><h3 id="drag">RO Farm<span class="sp"></span><button class="hgo" id="go" title="Começar">▶</button><button id="min" title="minimizar">–</button><button id="close" title="fechar">✕</button></h3>
+        <div class="upd" id="upd" hidden>
+          <div><b>Nova versão <span id="updv"></span></b> disponível (você tem ${VERSION}).</div>
+          <div id="updh" hidden>
+            <ol><li>Na pasta da extensão, rode:<code>git pull</code>(ou o arquivo <i>atualizar.sh</i> / <i>atualizar.bat</i>)</li>
+            <li>Em <i>chrome://extensions</i>, clique em recarregar na extensão.</li>
+            <li>Atualize (F5) a página do jogo.</li></ol>
+          </div>
+          <div class="b"><button class="go" id="updc">Copiar git pull</button><button class="x" id="updm">Como atualizar</button></div>
+        </div>
         <div class="full">
         <nav class="tabs" id="tabs">
           <button data-t="alvos">Alvos</button><button data-t="combate">Combate</button><button data-t="cidade">Cidade</button><button data-t="suporte">Suporte</button><button data-t="storage">Storage</button>
@@ -1166,7 +1183,7 @@
           </div>
         </div>
         </div>
-        <div class="s" id="st">parado</div></div>`;
+        <div class="s" id="st">parado</div><div class="ver">v${VERSION}</div></div>`;
     root.getElementById('close').onclick = () => { stop(); host.remove(); host = null; };
     root.getElementById('go').onclick = () => {
       if (S.running) { stop(); return; }
@@ -1176,6 +1193,12 @@
     root.getElementById('cancel').onclick = () => { scanState = null; root.getElementById('scanbox').hidden = true; };
     root.getElementById('clear').onclick = () => { S.selectedJobs.clear(); saveSettings(); renderList(); if (S.running) stop(); };
     root.getElementById('add').onclick = addPending;
+    root.getElementById('updm').onclick = () => { const h = root.getElementById('updh'); h.hidden = !h.hidden; };
+    root.getElementById('updc').onclick = async () => {
+      try { await navigator.clipboard.writeText('git pull'); status('copiado: git pull'); }
+      catch (_e) { root.getElementById('updh').hidden = false; status('selecione o comando e copie (Ctrl+C)'); }
+    };
+    checkUpdate();
     for (const id of ['go', 'close']) root.getElementById(id).addEventListener('pointerdown', (ev) => ev.stopPropagation());
     root.getElementById('tabs').addEventListener('click', (ev) => {
       const b = ev.target.closest('button[data-t]');
@@ -1198,6 +1221,30 @@
     setupDrag();
     renderList();
     (document.body || document.documentElement).appendChild(host);
+  }
+
+  // Confere no GitHub se existe versão mais nova (manifest.json do branch main) e avisa na janela.
+  const verNum = (v) => String(v).split('.').map((n) => parseInt(n, 10) || 0);
+  function isNewer(a, b) {
+    const x = verNum(a), y = verNum(b);
+    for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
+    return false;
+  }
+  async function checkUpdate() {
+    try {
+      const last = settings.updCheck || 0;
+      let latest = settings.updLatest;
+      if (Date.now() - last > 6 * 3600 * 1000) { // no máximo a cada 6 h
+        const r = await fetch(`https://raw.githubusercontent.com/${REPO}/main/manifest.json`, { cache: 'no-store' });
+        if (!r.ok) return;
+        latest = (await r.json()).version;
+        settings.updCheck = Date.now(); settings.updLatest = latest; saveSettings();
+      }
+      if (latest && isNewer(latest, VERSION) && root) {
+        root.getElementById('updv').textContent = latest;
+        root.getElementById('upd').hidden = false;
+      }
+    } catch (_e) { /* sem rede ou bloqueado: ignora */ }
   }
 
   // mostra uma aba da janela (alvos, combate, cidade, suporte, storage)
@@ -1561,7 +1608,7 @@
 
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
-    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals, weightPct, readItemLists,
+    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals, weightPct, readItemLists, checkUpdate, VERSION,
     // __ROFARM__.sent() mostra os últimos opcodes enviados ao servidor (0x90 = clique em NPC)
     sent() { return wsSent.slice(-30).map((x) => ({ op: '0x' + x.op.toString(16), ha_ms: Math.round(performance.now() - x.t) })); },
     // __ROFARM__.npcs() lista os NPCs conhecidos (nome, job, célula, retângulo na tela) para diagnóstico
