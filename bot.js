@@ -691,10 +691,21 @@
     return fn();
   }
   // janela do roBrowser aberta (o host tem o id do componente)
+  // O host de cada janela tem o id do componente COM a versão (InventoryV3, StorageV0...), por isso
+  // 'Inventory' e 'Storage' são procurados por padrão e os demais pelo id exato.
+  const WIN_RE = { Inventory: /^Inventory(V\d+)?$/, Storage: /^Storage(V\d+)?$/ };
   const openWindow = (id) => {
-    const h = document.getElementById(id);
-    return h && h.isConnected && h.style.display !== 'none' && h.shadowRoot ? h : null;
+    const ok = (h) => h && h.isConnected && h.style.display !== 'none' && h.shadowRoot;
+    if (!WIN_RE[id]) { const h = document.getElementById(id); return ok(h) ? h : null; }
+    for (const h of document.querySelectorAll('div[id]')) if (WIN_RE[id].test(h.id) && ok(h)) return h;
+    return null;
   };
+
+  function closeStorageWindow() {
+    const st = openWindow('Storage');
+    const b = st && (st.shadowRoot.querySelector('.footer .close') || st.shadowRoot.querySelector('.close'));
+    if (b) b.click();
+  }
 
   // peso atual em % (a janela de status mostra peso/10 e máximo/10)
   function weightPct() {
@@ -722,19 +733,46 @@
     if (b) { b.click(); await sleep(400); }
   }
 
-  // Lê os nomes dos itens do inventário (abas usáveis, etc e equipamentos) para escolher as exceções.
-  async function scanInventoryNames() {
-    const host = openWindow('Inventory');
-    if (!host) return null;
-    const names = new Set();
-    for (const tab of ['item', 'etc', 'equip']) {
-      await selectInvTab(host.shadowRoot, tab);
-      for (const el of invItemEls(host.shadowRoot)) {
-        const n = await itemName(host.shadowRoot, el);
-        if (n) names.add(n);
+  // Lê os nomes dos itens do inventário (passando o mouse em cada um) e do storage (o nome já está na
+  // tela). Abre as janelas que estiverem fechadas e fecha de novo só as que foram abertas aqui.
+  async function readItemLists() {
+    const res = { inv: new Set(), sto: new Set() };
+    let openedInv = false, openedSto = false;
+
+    if (!openWindow('Inventory')) {
+      pressKey(CONFIG.invKey);
+      openedInv = !!(await waitFor(() => openWindow('Inventory'), 3000));
+    }
+    const inv = openWindow('Inventory');
+    if (inv) {
+      for (const tab of ['item', 'etc', 'equip']) {
+        await selectInvTab(inv.shadowRoot, tab);
+        for (const el of invItemEls(inv.shadowRoot)) {
+          const n = await itemName(inv.shadowRoot, el);
+          if (n) res.inv.add(n);
+        }
       }
     }
-    return [...names].sort((a, b) => a.localeCompare(b));
+
+    if (!openWindow('Storage') && CONFIG.storageKey) {
+      pressKey(CONFIG.storageKey);
+      openedSto = !!(await waitFor(() => openWindow('Storage'), 4000));
+    }
+    const sto = openWindow('Storage');
+    if (sto) {
+      for (const tab of ['item', 'etc', 'equip']) {
+        const b = sto.shadowRoot.querySelector(`[data-tab="${tab}"]`);
+        if (b) { b.click(); await sleep(400); }
+        for (const el of sto.shadowRoot.querySelectorAll('.container .content .item .name')) {
+          const n = el.textContent.trim();
+          if (n) res.sto.add(n);
+        }
+      }
+    }
+
+    if (openedSto) { closeStorageWindow(); await sleep(500); }
+    if (openedInv && openWindow('Inventory')) pressKey(CONFIG.invKey);
+    return { inv: [...res.inv], sto: [...res.sto], haveInv: !!inv, haveSto: !!sto };
   }
 
   // Abre o storage, guarda tudo que não está na lista de exceções (Alt+clique direito no item é o
@@ -784,9 +822,7 @@
     }
 
     // fecha o storage (o servidor só libera os NPCs depois disso) e o inventário, se fomos nós que abrimos
-    const st = openWindow('Storage');
-    const closeBtn = st && (st.shadowRoot.querySelector('.footer .close') || st.shadowRoot.querySelector('.close'));
-    if (closeBtn) closeBtn.click();
+    closeStorageWindow();
     await sleep(600);
     if (openedInv && openWindow('Inventory')) pressKey(CONFIG.invKey);
     await sleep(600);
@@ -1065,6 +1101,10 @@
         .cfg input{text-align:center}
         .cfg input[type=checkbox]{width:auto}
         .cfg input[readonly]{cursor:pointer}
+        .cfg label.ck{justify-content:flex-start;background:#1b1e25;border:1px solid #333;border-radius:6px;padding:3px 6px;cursor:pointer}
+        .cfg label.ck input{width:auto}
+        .ck .nm{flex:1;line-height:1.2;word-break:break-word}
+        .ck small{color:#999;font-size:10px}
         .b{display:flex;gap:6px;margin-top:8px}
         button{flex:1;padding:6px;border-radius:6px;border:0;cursor:pointer;font-weight:600}
         .go{background:#4caf50;color:#fff}.x{background:#555;color:#fff}
@@ -1134,11 +1174,10 @@
             <label>Guardar itens no storage<input type="checkbox" id="se"></label>
             <label>Tecla do @storage<input id="sk" readonly></label>
             <label>Guardar se o peso passar de (%)<input id="sw" type="number" min="1" max="99" step="1"></label>
-            <div class="t">Itens que ficam no inventário</div>
-            <div class="l" id="sxlist"></div>
-            <label>Item<input id="sx" type="text" list="sxdl" placeholder="nome do item"></label>
-            <datalist id="sxdl"></datalist>
-            <div class="b" style="margin-top:0"><button class="x" id="sxr">Ler inventário</button><button class="go" id="sxa">Adicionar</button></div>
+            <div class="t">Itens que ficam no inventário (marcados)</div>
+            <div class="b" style="margin-top:0"><button class="x" id="sxr">Ler inventário e storage</button></div>
+            <label>Filtrar<input id="sxf" type="text" placeholder="buscar na lista"></label>
+            <div class="l" id="sxlist" style="max-height:260px"></div>
           </div>
         </div>
         </div>
@@ -1245,7 +1284,8 @@
 
   function setupStorageUI() {
     const se = root.getElementById('se'), sw = root.getElementById('sw'), list = root.getElementById('sxlist');
-    const sx = root.getElementById('sx'), dl = root.getElementById('sxdl');
+    const filter = root.getElementById('sxf');
+    let seen = new Map(); // nome -> 'inventário' | 'storage' | 'inventário e storage' (última leitura)
     se.checked = CONFIG.storageEnabled;
     se.addEventListener('change', () => { CONFIG.storageEnabled = se.checked; saveSettings(); });
     sw.value = CONFIG.storageWeightPct;
@@ -1256,29 +1296,40 @@
     });
     bindKeyInput(root.getElementById('sk'), () => CONFIG.storageKey, (v) => { CONFIG.storageKey = v; });
 
+    // lista de itens com caixa de marcar: marcado = fica no inventário (exceção)
     const render = () => {
-      if (!CONFIG.storageKeep.length) { list.innerHTML = '<div class="empty">(vazia: TUDO vai para o storage)</div>'; return; }
+      const names = [...new Set([...CONFIG.storageKeep, ...seen.keys()])].sort((a, b) => a.localeCompare(b));
+      const q = norm(filter.value);
+      const shown = names.filter((n) => !q || norm(n).includes(q));
+      if (!names.length) { list.innerHTML = '<div class="empty">(vazia: TUDO vai para o storage) clique em "Ler inventário e storage"</div>'; return; }
+      if (!shown.length) { list.innerHTML = '<div class="empty">nenhum item com esse filtro</div>'; return; }
       list.replaceChildren();
-      for (const name of CONFIG.storageKeep) {
-        const row = document.createElement('div'); row.className = 'it';
-        row.innerHTML = '<div class="nm"><span></span></div><button title="remover">×</button>';
-        row.querySelector('span').textContent = name;
-        row.querySelector('button').onclick = () => { CONFIG.storageKeep = CONFIG.storageKeep.filter((x) => x !== name); saveSettings(); render(); };
+      for (const name of shown) {
+        const row = document.createElement('label'); row.className = 'ck';
+        row.innerHTML = '<input type="checkbox"><span class="nm"></span><small></small>';
+        const box = row.querySelector('input');
+        box.checked = CONFIG.storageKeep.some((x) => norm(x) === norm(name));
+        row.querySelector('.nm').textContent = name;
+        row.querySelector('small').textContent = seen.get(name) || '';
+        box.addEventListener('change', () => {
+          CONFIG.storageKeep = CONFIG.storageKeep.filter((x) => norm(x) !== norm(name));
+          if (box.checked) CONFIG.storageKeep.push(name);
+          saveSettings();
+        });
         list.appendChild(row);
       }
     };
+    filter.addEventListener('input', render);
     root.getElementById('sxr').onclick = async () => {
-      status('lendo o inventário…');
-      const names = await scanInventoryNames();
-      if (!names) { status('abra o inventário (Alt+E) e clique de novo'); return; }
-      dl.replaceChildren(...names.map((n) => { const o = document.createElement('option'); o.value = n; return o; }));
-      status(`${names.length} item(ns) lido(s): digite ou escolha no campo Item`);
-    };
-    root.getElementById('sxa').onclick = () => {
-      const name = sx.value.trim();
-      if (!name) { status('digite ou escolha o nome do item'); return; }
-      if (!CONFIG.storageKeep.some((x) => norm(x) === norm(name))) CONFIG.storageKeep.push(name);
-      sx.value = ''; saveSettings(); render();
+      if (S.running) { status('pare o bot antes de ler o inventário'); return; }
+      status('lendo inventário e storage…');
+      const r = await readItemLists();
+      if (!r.haveInv && !r.haveSto) { status('não consegui abrir o inventário (confira o atalho Alt+E) nem o storage'); return; }
+      seen = new Map();
+      for (const n of r.inv) seen.set(n, 'inventário');
+      for (const n of r.sto) seen.set(n, seen.has(n) ? 'inventário e storage' : 'storage');
+      status(`${r.inv.length} item(ns) no inventário, ${r.sto.length} no storage` + (r.haveSto ? '' : ' (storage não abriu: confira a tecla)'));
+      render();
     };
     render();
   }
@@ -1528,7 +1579,7 @@
 
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
-    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals, weightPct, scanInventoryNames,
+    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals, weightPct, readItemLists,
     // __ROFARM__.sent() mostra os últimos opcodes enviados ao servidor (0x90 = clique em NPC)
     sent() { return wsSent.slice(-30).map((x) => ({ op: '0x' + x.op.toString(16), ha_ms: Math.round(performance.now() - x.t) })); },
     // __ROFARM__.npcs() lista os NPCs conhecidos (nome, job, célula, retângulo na tela) para diagnóstico
