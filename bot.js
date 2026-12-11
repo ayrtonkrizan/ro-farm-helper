@@ -65,7 +65,6 @@
     autoBuffs: [],         // [{ name, key, nextTry, tries }] buffs reaplicados sozinhos
     castUntil: 0,
     supportTimer: null,
-    potNext: { hp: 0, sp: 0 },
     prog: null,            // progresso no alvo atual { gid, hp, pos, t }
     hpFeedSeen: false,     // o servidor já mandou o HP de algum monstro nesta sessão
     rt: null,              // rotina da cidade em andamento
@@ -480,8 +479,7 @@
   }
 
   // LOOP DE SUPORTE (roda em paralelo ao loop de bater/andar/telar, a cada ~150 ms):
-  //  - POTs: quando HP/SP cai abaixo do percentual, aperta a tecla. Se várias POTs do mesmo tipo
-  //    valem, usa só a de menor percentual (a mais "de emergência") e espera potIntervalMs.
+  //  - POTs: quando HP/SP cai abaixo do percentual, aperta a tecla (todas as que valem, em rodízio).
   //  - Buffs de tecla única (ex.: Improve Concentration, Falcon Eyes): quando o ícone some, aperta o
   //    atalho; se 3 tentativas não pegarem (sem SP, sem item), espera 30 s para não apertar à toa.
   function supportStep(t) {
@@ -491,15 +489,18 @@
     if (pots.length) {
       const vit = readVitals();
       if (vit) {
-        for (const kind of ['hp', 'sp']) {
-          const cur = vit[kind], max = vit[kind + 'Max'];
-          if (!(max > 0) || !(cur > 0) || t < S.potNext[kind]) continue; // sem dados, morto ou em espera
+        // Todas as POTs cujo percentual vale são usadas (cada uma com a sua própria espera), uma por
+        // passada do loop (150 ms), em rodízio. Assim dá para gastar POTs de drop e se curar ao mesmo tempo.
+        for (const ab of pots) {
+          if (t < ab.nextTry) continue;
+          const cur = vit[ab.kind], max = vit[ab.kind + 'Max'];
+          if (!(max > 0) || !(cur > 0)) continue; // sem dados ou morto
           const pct = (cur * 100) / max;
-          const pick = pots.filter((a) => a.kind === kind && pct < a.pct).sort((a, b) => a.pct - b.pct)[0];
-          if (pick) {
-            pressKey(pick.key);
-            S.potNext[kind] = t + CONFIG.potIntervalMs;
-            status(`usando ${pick.name} (${Math.floor(pct)}%)`);
+          if (pct < ab.pct) {
+            pressKey(ab.key);
+            ab.nextTry = t + CONFIG.potIntervalMs;
+            status(`usando ${ab.name} (${Math.floor(pct)}%)`);
+            break;
           }
         }
       }
