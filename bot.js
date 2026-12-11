@@ -1025,17 +1025,24 @@
       <style>
         :host{all:initial}
         [hidden]{display:none!important}
-        .p{font:13px system-ui,sans-serif;color:#eee;background:rgba(20,22,28,.94);border:1px solid #444;
-           border-radius:10px;padding:10px;width:320px;max-height:92vh;overflow:auto;box-shadow:0 6px 24px rgba(0,0,0,.5)}
-        h3{margin:0 0 8px;font-size:14px;cursor:move;user-select:none;touch-action:none;display:flex;align-items:center}
-        h3 small{flex:1}
-        h3 button{flex:0 0 auto;width:24px;height:22px;padding:0;background:#555;color:#fff;line-height:1}
-        .p.min{width:200px}
+        .p{font:13px system-ui,sans-serif;color:#eee;background:rgba(20,22,28,.95);border:1px solid #444;
+           border-radius:10px;padding:10px;width:340px;max-height:92vh;overflow:auto;box-shadow:0 6px 24px rgba(0,0,0,.5)}
+        h3{margin:0 0 8px;font-size:14px;cursor:move;user-select:none;touch-action:none;display:flex;align-items:center;gap:4px}
+        h3 .sp{flex:1}
+        h3 button{flex:0 0 auto;width:26px;height:24px;padding:0;background:#555;color:#fff;line-height:1;font-size:13px}
+        h3 button.hgo{background:#4caf50}
+        h3 button.hgo.run{background:#c0392b}
+        .p.min{width:190px}
         .p.min h3{margin-bottom:0}
-        .p.min .full{display:none}
+        .p.min .full,.p.min #close{display:none}
         .p.min .s{margin-top:6px}
-        h3 small{font-weight:400;font-size:10px;color:#888;margin-left:6px}
+        .tabs{display:flex;gap:2px;border-bottom:1px solid #444;margin-bottom:8px}
+        .tabs button{flex:1;padding:6px 2px;border-radius:6px 6px 0 0;background:transparent;color:#9aa;font-size:12px;font-weight:600;border-bottom:2px solid transparent}
+        .tabs button.on{color:#fff;background:#262a33;border-bottom-color:#4caf50}
+        .pane{display:none}
+        .pane.on{display:block}
         .t{font-size:11px;font-weight:700;color:#9ab;margin:8px 0 4px;text-transform:uppercase;letter-spacing:.04em}
+        .pane > .t:first-child,.cfg > .t:first-child{margin-top:0}
         .l{max-height:150px;overflow:auto;display:grid;gap:4px}
         .it{display:flex;align-items:center;gap:6px;background:#1b1e25;border:1px solid #333;border-radius:6px;padding:3px 6px}
         .it img{width:28px;height:28px;object-fit:contain;image-rendering:pixelated}
@@ -1051,7 +1058,7 @@
         .ph{height:48px;display:flex;align-items:center;justify-content:center;color:#888;font-size:11px}
         .n{font-size:11px;line-height:1.2;word-break:break-word}
         .c{font-size:10px;color:#999}
-        .cfg{margin-top:10px;border-top:1px solid #333;padding-top:8px;display:grid;gap:6px}
+        .cfg{display:grid;gap:6px}
         .cfg label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
         .cfg label.dis{opacity:.4}
         .cfg input,.cfg select{width:150px;box-sizing:border-box;padding:4px 6px;border-radius:6px;border:1px solid #555;background:#1b1e25;color:#eee;font:inherit}
@@ -1061,57 +1068,79 @@
         .b{display:flex;gap:6px;margin-top:8px}
         button{flex:1;padding:6px;border-radius:6px;border:0;cursor:pointer;font-weight:600}
         .go{background:#4caf50;color:#fff}.x{background:#555;color:#fff}
-        .s{margin-top:8px;font-size:11px;color:#aaa}
+        .s{margin-top:8px;font-size:11px;color:#aaa;word-break:break-word}
         .e{color:#f88}
       </style>
-      <div class="p"><h3 id="drag">RO Farm<small>arraste para mover</small><button id="min" title="minimizar">–</button></h3>
+      <div class="p"><h3 id="drag">RO Farm<span class="sp"></span><button class="hgo" id="go" title="Começar">▶</button><button id="min" title="minimizar">–</button><button id="close" title="fechar">✕</button></h3>
         <div class="full">
-        <div class="t">Lista de alvos</div>
-        <div class="l" id="list"></div>
-        <div class="b"><button class="x" id="scan">Ver monstros na visão</button><button class="x" id="clear">Limpar lista</button></div>
-        <div id="scanbox" hidden>
-          <div class="t">Na visão — clique para selecionar</div>
-          <div id="body"></div>
-          <div class="b"><button class="go" id="add">Adicionar à lista</button><button class="x" id="cancel">Cancelar</button></div>
+        <nav class="tabs" id="tabs">
+          <button data-t="alvos">Alvos</button><button data-t="combate">Combate</button><button data-t="cidade">Cidade</button><button data-t="suporte">Suporte</button><button data-t="storage">Storage</button>
+        </nav>
+
+        <div class="pane" data-p="alvos">
+          <div class="t">Lista de alvos</div>
+          <div class="l" id="list"></div>
+          <div class="b"><button class="x" id="scan">Ver monstros na visão</button><button class="x" id="clear">Limpar lista</button></div>
+          <div id="scanbox" hidden>
+            <div class="t">Na visão — clique para selecionar</div>
+            <div id="body"></div>
+            <div class="b"><button class="go" id="add">Adicionar à lista</button><button class="x" id="cancel">Cancelar</button></div>
+          </div>
         </div>
-        <div class="cfg" id="cfg">
-          <label>Sem monstro na tela
-            <select id="mode"><option value="walk">Andar e usar a asa</option><option value="stay">Ficar parado (esperar nascer)</option></select></label>
-          <label id="wkl">Tecla da asa de mosca<input id="wk" readonly></label>
-          <label>Segundos sem tirar HP antes de trocar de alvo<input id="tt" type="number" min="1" max="30" step="0.5"></label>
-          <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
+
+        <div class="pane" data-p="combate">
+          <div class="cfg" id="cfg">
+            <div class="t">Quando não há monstro</div>
+            <label>Sem monstro na tela
+              <select id="mode"><option value="walk">Andar e usar a asa</option><option value="stay">Ficar parado (esperar nascer)</option></select></label>
+            <label id="wkl">Tecla da asa de mosca<input id="wk" readonly></label>
+            <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
+            <div class="t">Alvo inalcançável</div>
+            <label>Segundos sem tirar HP antes de trocar<input id="tt" type="number" min="1" max="30" step="0.5"></label>
+          </div>
         </div>
-        <div class="cfg" id="tcfg">
-          <label>Voltar à cidade se o buff acabar<input type="checkbox" id="te"></label>
-          <label>Buff monitorado<select id="tb"></select></label>
-          <div class="b"><button class="x" id="tbr">Ver buffs ativos</button></div>
-          <label>Tecla do @go 0<input id="tk" readonly></label>
-          <label>NPC curandeiro<input id="th" type="text"></label>
-          <label>NPC teleportador<input id="tw" type="text"></label>
-          <label>Encantar a arma antes de ir<input type="checkbox" id="ee"></label>
-          <label>Elemento<select id="el"><option>Terra</option><option>Vento</option><option>Água</option><option>Fogo</option><option>Fantasma</option><option>Sombrio</option><option>Sagrado</option></select></label>
-          <label>NPC encantador<input id="en" type="text"></label>
+
+        <div class="pane" data-p="cidade">
+          <div class="cfg" id="tcfg">
+            <div class="t">Voltar à cidade</div>
+            <label>Voltar se o buff acabar<input type="checkbox" id="te"></label>
+            <label>Buff monitorado<select id="tb"></select></label>
+            <div class="b" style="margin-top:0"><button class="x" id="tbr">Ver buffs ativos</button></div>
+            <label>Tecla do @go 0<input id="tk" readonly></label>
+            <div class="t">NPCs</div>
+            <label>NPC curandeiro<input id="th" type="text"></label>
+            <label>NPC teleportador<input id="tw" type="text"></label>
+            <div class="t">Encantamento da arma</div>
+            <label>Encantar antes de ir<input type="checkbox" id="ee"></label>
+            <label>Elemento<select id="el"><option>Terra</option><option>Vento</option><option>Água</option><option>Fogo</option><option>Fantasma</option><option>Sombrio</option><option>Sagrado</option></select></label>
+            <label>NPC encantador<input id="en" type="text"></label>
+          </div>
         </div>
-        <div class="cfg" id="scfg">
-          <div class="t" style="margin:0">Storage na cidade</div>
-          <label>Guardar itens no storage<input type="checkbox" id="se"></label>
-          <label>Tecla do @storage<input id="sk" readonly></label>
-          <label>Guardar se o peso passar de (%)<input id="sw" type="number" min="1" max="99" step="1"></label>
-          <div class="t" style="margin:4px 0 0">Itens que ficam no inventário</div>
-          <div class="l" id="sxlist"></div>
-          <label>Item<input id="sx" type="text" list="sxdl" placeholder="nome do item"></label>
-          <datalist id="sxdl"></datalist>
-          <div class="b"><button class="x" id="sxr">Ler inventário</button><button class="go" id="sxa">Adicionar</button></div>
+
+        <div class="pane" data-p="suporte">
+          <div class="cfg" id="acfg">
+            <div class="t">Buffs e POTs automáticos (uma tecla)</div>
+            <div class="l" id="ablist"></div>
+            <label>Buff / POT<select id="abn"></select></label>
+            <label id="abpl">Usar POT abaixo de (%)<input id="abp" type="number" min="1" max="99" step="1" value="50"></label>
+            <label>Tecla do atalho<input id="abk" readonly></label>
+            <div class="b" style="margin-top:0"><button class="x" id="abr">Ver buffs ativos</button><button class="go" id="aba">Adicionar</button></div>
+          </div>
         </div>
-        <div class="cfg" id="acfg">
-          <div class="t" style="margin:0">Buffs e POTs automáticos (uma tecla)</div>
-          <div class="l" id="ablist"></div>
-          <label>Buff / POT<select id="abn"></select></label>
-          <label id="abpl">Usar POT abaixo de (%)<input id="abp" type="number" min="1" max="99" step="1" value="50"></label>
-          <label>Tecla do atalho<input id="abk" readonly></label>
-          <div class="b"><button class="x" id="abr">Ver buffs ativos</button><button class="go" id="aba">Adicionar</button></div>
+
+        <div class="pane" data-p="storage">
+          <div class="cfg" id="scfg">
+            <div class="t">Storage na cidade</div>
+            <label>Guardar itens no storage<input type="checkbox" id="se"></label>
+            <label>Tecla do @storage<input id="sk" readonly></label>
+            <label>Guardar se o peso passar de (%)<input id="sw" type="number" min="1" max="99" step="1"></label>
+            <div class="t">Itens que ficam no inventário</div>
+            <div class="l" id="sxlist"></div>
+            <label>Item<input id="sx" type="text" list="sxdl" placeholder="nome do item"></label>
+            <datalist id="sxdl"></datalist>
+            <div class="b" style="margin-top:0"><button class="x" id="sxr">Ler inventário</button><button class="go" id="sxa">Adicionar</button></div>
+          </div>
         </div>
-        <div class="b"><button class="go" id="go">Começar</button><button class="x" id="close">Fechar</button></div>
         </div>
         <div class="s" id="st">parado</div></div>`;
     root.getElementById('close').onclick = () => { stop(); host.remove(); host = null; };
@@ -1123,6 +1152,12 @@
     root.getElementById('cancel').onclick = () => { scanState = null; root.getElementById('scanbox').hidden = true; };
     root.getElementById('clear').onclick = () => { S.selectedJobs.clear(); saveSettings(); renderList(); if (S.running) stop(); };
     root.getElementById('add').onclick = addPending;
+    for (const id of ['go', 'close']) root.getElementById(id).addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    root.getElementById('tabs').addEventListener('click', (ev) => {
+      const b = ev.target.closest('button[data-t]');
+      if (b) { selectTab(b.dataset.t); settings.tab = b.dataset.t; saveSettings(); }
+    });
+    selectTab(settings.tab);
     const minBtn = root.getElementById('min');
     const applyMin = () => {
       root.querySelector('.p').classList.toggle('min', !!settings.min);
@@ -1139,6 +1174,15 @@
     setupDrag();
     renderList();
     (document.body || document.documentElement).appendChild(host);
+  }
+
+  // mostra uma aba da janela (alvos, combate, cidade, suporte, storage)
+  function selectTab(name) {
+    if (!root) return;
+    const valid = ['alvos', 'combate', 'cidade', 'suporte', 'storage'];
+    if (!valid.includes(name)) name = 'alvos';
+    for (const b of root.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.t === name);
+    for (const pn of root.querySelectorAll('.pane')) pn.classList.toggle('on', pn.dataset.p === name);
   }
 
   function renderList() {
@@ -1422,11 +1466,15 @@
     log(msg);
     if (!root) return;
     root.getElementById('st').textContent = msg;
-    root.getElementById('go').textContent = S.running ? 'Parar' : 'Começar';
+    const g = root.getElementById('go');
+    g.textContent = S.running ? '■' : '▶';
+    g.title = S.running ? 'Parar' : 'Começar';
+    g.classList.toggle('run', S.running);
   }
 
   async function scanAndShow() {
     ensurePanel();
+    selectTab('alvos');
     if (!host.isConnected) (document.body || document.documentElement).appendChild(host);
     const box = root.getElementById('scanbox');
     const body = root.getElementById('body');
