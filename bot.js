@@ -30,6 +30,7 @@
     townBuff: 'Blessing',   // nome do buff monitorado (como aparece ao passar o mouse no ícone)
     townKey: { key: '5', code: 'Digit5', keyCode: 53, alt: true }, // atalho do @go 0 (Alt+5)
     townHealer: 'Healer',   // nome do NPC que dá o buff (basta clicar)
+    farmMap: '',            // mapa onde o bot deve ficar; se sair dele, volta pela cidade e pelo Warper ('' = desligado)
     storageEnabled: false,  // na cidade, guarda os itens do inventário no storage
     storageKey: { key: '6', code: 'Digit6', keyCode: 54, alt: true }, // atalho do @storage (Alt+6)
     storageWeightPct: 50,   // só guarda se o peso estiver acima de N%
@@ -98,6 +99,7 @@
       .map((x) => ({ kind: x.kind === 'hp' || x.kind === 'sp' ? x.kind : 'buff', name: x.name, key: x.key,
         pct: Number.isFinite(x.pct) ? x.pct : 50, nextTry: 0, tries: 0 }));
   }
+  if (typeof settings.farmMap === 'string') CONFIG.farmMap = settings.farmMap;
   if (typeof settings.storageEnabled === 'boolean') CONFIG.storageEnabled = settings.storageEnabled;
   if ('storageKey' in settings) CONFIG.storageKey = settings.storageKey;
   if (Number.isFinite(settings.storageWeightPct)) CONFIG.storageWeightPct = settings.storageWeightPct;
@@ -117,7 +119,7 @@
     settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.storageEnabled = CONFIG.storageEnabled; settings.storageKey = CONFIG.storageKey;
-    settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
+    settings.farmMap = CONFIG.farmMap; settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
@@ -134,6 +136,7 @@
     try {
       const u8 = data instanceof ArrayBuffer ? new Uint8Array(data)
         : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+      if (!hookedWs.has(this)) { hookedWs.add(this); this.addEventListener('message', onWsMessage); }
       if (u8 && u8.length >= 2) {
         wsSent.push({ t: performance.now(), op: u8[0] | (u8[1] << 8) });
         if (wsSent.length > 80) wsSent.shift();
@@ -142,6 +145,31 @@
     return origWsSend.apply(this, arguments);
   };
   const sentSince = (op, t0) => wsSent.some((x) => x.op === op && x.t >= t0);
+
+  // Mapa atual: o servidor manda o nome do mapa (…".gat") ao entrar no mapa (0x0071 / 0x0AC5, escolha do
+  // personagem) e a cada teletransporte (0x0091, inclusive asa de mosca dentro do mesmo mapa).
+  const mapInfo = { name: '', at: 0 };
+  const hookedWs = new WeakSet();
+  function onWsMessage(ev) {
+    try {
+      const d = ev.data;
+      if (d instanceof ArrayBuffer) scanMapPacket(new Uint8Array(d));
+      else if (typeof Blob !== 'undefined' && d instanceof Blob) d.arrayBuffer().then((b) => scanMapPacket(new Uint8Array(b)));
+    } catch (_) { /* nunca atrapalha o jogo */ }
+  }
+  function scanMapPacket(u8) {
+    const isName = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 64 || c === 45;
+    for (let i = 3; i + 3 < u8.length; i++) {
+      if (u8[i] !== 0x2e || u8[i + 1] !== 0x67 || u8[i + 2] !== 0x61 || u8[i + 3] !== 0x74) continue; // ".gat"
+      let st = i;
+      while (st > 0 && isName(u8[st - 1])) st--;
+      const op = (k) => (st >= k ? u8[st - k] | (u8[st - k + 1] << 8) : -1);
+      if (i > st && (op(2) === 0x0091 || op(6) === 0x0071 || op(6) === 0x0ac5)) {
+        mapInfo.name = String.fromCharCode(...u8.subarray(st, i));
+        mapInfo.at = performance.now();
+      }
+    }
+  }
 
   // --------------------------------------------- descoberta das entidades
   const looksLikeEntity = (o) =>
@@ -173,7 +201,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.16.2'; // manter igual ao manifest.json
+  const VERSION = '0.17.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -570,7 +598,25 @@
     S.rt = { phase: 'go', t0: t, phaseSince: t, sent: 0, tries: 0, retries: 0, clicks: 0, lastClick: 0, busy: false, reason };
     S.target = null; S.buffMissingSince = 0; S.lastRoutineStart = t;
     if (reason === 'weight') S.lastWeightTrip = t;
-    status(reason === 'weight' ? 'peso alto, voltando à cidade para guardar itens' : `${CONFIG.townBuff} acabou, voltando à cidade`);
+    status(reason === 'weight' ? 'peso alto, voltando à cidade para guardar itens'
+      : reason === 'lost' ? `fora do mapa de farm (${mapInfo.name}), voltando pela cidade`
+      : `${CONFIG.townBuff} acabou, voltando à cidade`);
+  }
+
+  // Fora do mapa de farm (asa levou para outro mapa, teleporte etc.): volta pelo @go 0, passa pelo
+  // Healer e usa o Warper, que leva ao último destino. Desiste depois de 3 tentativas em 10 minutos.
+  function checkLost(t) {
+    const want = String(CONFIG.farmMap || '').replace(/\.gat$/i, '').trim().toLowerCase();
+    if (!want || !mapInfo.name || !CONFIG.townKey) return false;
+    if (mapInfo.name.toLowerCase() === want) { S.lostTrips = []; return false; }
+    S.lostTrips = (S.lostTrips || []).filter((x) => t - x < 10 * 60 * 1000);
+    if (S.lostTrips.length >= 3) {
+      stop();
+      status(`não consegui voltar ao mapa ${CONFIG.farmMap} depois de 3 tentativas (estou em ${mapInfo.name}). Confira o último destino do Warper.`);
+      return false;
+    }
+    S.lostTrips.push(t);
+    return true;
   }
 
   // peso no limite: vai à cidade antes de ficar sobrecarregado (precisa do storage ligado e da tecla do @go)
@@ -883,8 +929,14 @@
     if (!S.running) return;
     const t = now();
     if (S.rt) { await routineStep(t); return; }
-    if (checkBuffLost(t)) { startRoutine(t); return; }
-    if (checkWeightHigh(t)) { startRoutine(t, 'weight'); return; }
+    // Não começa a rotina da cidade no meio de um teleporte (asa de mosca): o @go 0 se perderia no
+    // carregamento do mapa. Espera a asa/mapa assentarem.
+    const settling = t < S.castUntil || t < S.waitUntil + 1500 || t - mapInfo.at < 3500;
+    if (!settling) {
+      if (checkBuffLost(t)) { startRoutine(t); return; }
+      if (checkWeightHigh(t)) { startRoutine(t, 'weight'); return; }
+      if (checkLost(t)) { startRoutine(t, 'lost'); return; }
+    }
     if (t < S.castUntil) return;
     if (t < S.waitUntil) return;
 
@@ -1151,6 +1203,10 @@
               <select id="mode"><option value="walk">Andar e usar a asa</option><option value="stay">Ficar parado (esperar nascer)</option></select></label>
             <label id="wkl">Tecla da asa de mosca<input id="wk" readonly></label>
             <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
+            <div class="t">Mapa de farm</div>
+            <label>Mapa<input id="fm" type="text" placeholder="ex.: moc_fild01"></label>
+            <div class="b" style="margin-top:0"><button class="x" id="fmu">Usar mapa atual</button><button class="x" id="fmc">Desligar</button></div>
+            <div class="empty" id="fmi"></div>
             <div class="t">Alvo inalcançável</div>
             <label>Segundos sem tirar HP antes de trocar<input id="tt" type="number" min="1" max="30" step="0.5"></label>
           </div>
@@ -1228,6 +1284,7 @@
     setupTownUI();
     setupAutoBuffUI();
     setupStorageUI();
+    setupMapUI();
     setupDrag();
     renderList();
     (document.body || document.documentElement).appendChild(host);
@@ -1322,6 +1379,24 @@
       saveSettings();
       input.blur();
     });
+  }
+
+  function setupMapUI() {
+    const fm = root.getElementById('fm'), info = root.getElementById('fmi');
+    fm.value = CONFIG.farmMap;
+    fm.addEventListener('change', () => { CONFIG.farmMap = fm.value.trim().replace(/\.gat$/i, ''); fm.value = CONFIG.farmMap; saveSettings(); });
+    root.getElementById('fmu').onclick = () => {
+      if (!mapInfo.name) { info.textContent = 'mapa atual ainda desconhecido: ele aparece depois de trocar de mapa ou usar a asa uma vez.'; return; }
+      CONFIG.farmMap = mapInfo.name.replace(/\.gat$/i, ''); fm.value = CONFIG.farmMap; saveSettings();
+    };
+    root.getElementById('fmc').onclick = () => { CONFIG.farmMap = ''; fm.value = ''; saveSettings(); };
+    const upd = () => {
+      if (!root || !root.getElementById('fmi')) return;
+      info.textContent = `Mapa atual: ${mapInfo.name || 'desconhecido'}. ` + (CONFIG.farmMap
+        ? 'Se o personagem sair do mapa de farm, o bot volta pela cidade e pelo Warper.'
+        : 'Vazio = não confere o mapa.');
+    };
+    upd(); setInterval(upd, 1500);
   }
 
   function setupStorageUI() {
@@ -1625,7 +1700,7 @@
 
   // ------------------------------------------------- debug no console (F12)
   window.__ROFARM__ = {
-    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals, weightPct, readItemLists, checkUpdate, VERSION,
+    S, CONFIG, start, stop, scan: scanAndShow, activeBuffs, readVitals, weightPct, readItemLists, checkUpdate, VERSION, mapInfo,
     // __ROFARM__.sent() mostra os últimos opcodes enviados ao servidor (0x90 = clique em NPC)
     sent() { return wsSent.slice(-30).map((x) => ({ op: '0x' + x.op.toString(16), ha_ms: Math.round(performance.now() - x.t) })); },
     // __ROFARM__.npcs() lista os NPCs conhecidos (nome, job, célula, retângulo na tela) para diagnóstico
