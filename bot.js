@@ -201,7 +201,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.17.0'; // manter igual ao manifest.json
+  const VERSION = '0.17.1'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -472,13 +472,33 @@
         c.querySelectorAll('.time').forEach((x) => x.remove());
         name = c.textContent.trim();
       }
-      out.push({ name: name || '(sem nome)', el: st });
+      const tt = (st.querySelector('.time') || {}).textContent;
+      out.push({ name: name || '(sem nome)', el: st, timed: !!(tt && tt.trim()) });
     }
     return out;
   }
   function activeBuffs() {
     const b = buffElements();
     return b && b.map((x) => x.name);
+  }
+
+  // Às vezes o ícone de um buff que já acabou fica preso na tela (o aviso de remoção se perde), mas sem
+  // o contador de tempo. Um ícone sem tempo só conta como buff ativo nos primeiros 2,5 s (enquanto o
+  // contador ainda está sendo desenhado); depois disso é tratado como buff que acabou.
+  const untimedSeen = new Map(); // nome -> quando foi visto sem tempo pela primeira vez
+  function liveBuffNames(t, strict = false) {
+    const els = buffElements();
+    if (!els) return null;
+    const out = [];
+    const present = new Set();
+    for (const x of els) {
+      if (x.timed) { untimedSeen.delete(x.name); out.push(x.name); continue; }
+      present.add(x.name);
+      if (!untimedSeen.has(x.name)) untimedSeen.set(x.name, t);
+      if (!strict && t - untimedSeen.get(x.name) < 2500) out.push(x.name);
+    }
+    for (const k of [...untimedSeen.keys()]) if (!present.has(k)) untimedSeen.delete(k);
+    return out;
   }
 
   // o nome do ícone pode ter espaços/linhas extras: compara por "contém", sem diferenciar maiúsculas
@@ -493,12 +513,13 @@
     if (mine) {
       S.buffMissingSince = 0;
       // o contador do ícone zera ("") quando o tempo acaba, antes mesmo do servidor remover o buff
-      const txt = (mine.el.querySelector('.time') || {}).textContent;
-      if (txt && txt.trim()) S.buffHadTime = true;
-      else if (S.buffHadTime) { S.buffHadTime = false; return true; }
+      if (mine.timed) { S.buffHadTime = true; S.untimedSince = 0; }
+      else if (S.buffHadTime) { S.buffHadTime = false; S.untimedSince = 0; return true; }
+      else if (!S.untimedSince) S.untimedSince = t;
+      else if (t - S.untimedSince >= 2500) { S.untimedSince = 0; return true; } // ícone preso, sem tempo
       return false;
     }
-    S.buffHadTime = false;
+    S.buffHadTime = false; S.untimedSince = 0;
     if (!S.buffMissingSince) { S.buffMissingSince = t; if (CONFIG.buffMissingMs > 0) return false; }
     return t - S.buffMissingSince >= CONFIG.buffMissingMs;
   }
@@ -550,7 +571,7 @@
     }
 
     if (S.rt) return; // durante a rotina da cidade não reaplica buffs
-    const names = activeBuffs();
+    const names = liveBuffNames(t);
     if (!names || t < S.waitUntil + CONFIG.buffGraceMs) return;
     for (const ab of S.autoBuffs) {
       if (ab.kind !== 'buff') continue;
@@ -676,7 +697,7 @@
         const nx = CONFIG.enchantEnabled ? 'enchant' : 'warper';
         routineNext(nx, now()); status(nx === 'enchant' ? 'indo ao encantador' : 'indo ao teleportador');
       } else if (rt.phase === 'healer') {
-        if (hasBuff(activeBuffs())) {
+        if (hasBuff(liveBuffNames(t, true))) {
           // o Healer faz os drops de equipamento aparecerem no inventário, então o storage vem depois dele
           const nx = CONFIG.storageEnabled ? 'storage' : CONFIG.enchantEnabled ? 'enchant' : 'warper';
           routineNext(nx, t);
