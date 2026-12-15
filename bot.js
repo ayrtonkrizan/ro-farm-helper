@@ -152,6 +152,7 @@
   const hookedWs = new WeakSet();
   function onWsMessage(ev) {
     try {
+      mapInfo.msgs = (mapInfo.msgs || 0) + 1;
       const d = ev.data;
       if (d instanceof ArrayBuffer) scanMapPacket(new Uint8Array(d));
       else if (typeof Blob !== 'undefined' && d instanceof Blob) d.arrayBuffer().then((b) => scanMapPacket(new Uint8Array(b)));
@@ -201,7 +202,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.17.1'; // manter igual ao manifest.json
+  const VERSION = '0.18.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -620,23 +621,21 @@
     S.target = null; S.buffMissingSince = 0; S.lastRoutineStart = t;
     if (reason === 'weight') S.lastWeightTrip = t;
     status(reason === 'weight' ? 'peso alto, voltando à cidade para guardar itens'
-      : reason === 'lost' ? `fora do mapa de farm (${mapInfo.name}), voltando pela cidade`
+      : reason === 'lost' ? `fora do mapa de farm (${S.lostWhy}), refazendo o fluxo da cidade`
       : `${CONFIG.townBuff} acabou, voltando à cidade`);
   }
 
   // Fora do mapa de farm (asa levou para outro mapa, teleporte etc.): volta pelo @go 0, passa pelo
   // Healer e usa o Warper, que leva ao último destino. Desiste depois de 3 tentativas em 10 minutos.
   function checkLost(t) {
+    if (!CONFIG.townKey) return false;
+    if (S.lostAt && t - S.lostAt < 20000) return false; // não insiste mais que a cada 20 s
     const want = String(CONFIG.farmMap || '').replace(/\.gat$/i, '').trim().toLowerCase();
-    if (!want || !mapInfo.name || !CONFIG.townKey) return false;
-    if (mapInfo.name.toLowerCase() === want) { S.lostTrips = []; return false; }
-    S.lostTrips = (S.lostTrips || []).filter((x) => t - x < 10 * 60 * 1000);
-    if (S.lostTrips.length >= 3) {
-      stop();
-      status(`não consegui voltar ao mapa ${CONFIG.farmMap} depois de 3 tentativas (estou em ${mapInfo.name}). Confira o último destino do Warper.`);
-      return false;
-    }
-    S.lostTrips.push(t);
+    let why = '';
+    if (want && mapInfo.name && mapInfo.name.toLowerCase() !== want) why = `mapa ${mapInfo.name}`;
+    else if (CONFIG.townEnabled && (findNpc(CONFIG.townHealer) || findNpc(CONFIG.townWarper))) why = 'na cidade';
+    if (!why) return false;
+    S.lostAt = t; S.lostWhy = why;
     return true;
   }
 
@@ -650,12 +649,22 @@
     return pct !== null && pct >= CONFIG.storageGoPct;
   }
 
+  // A rotina nunca desliga o bot: se algo falha (preso num ponto da cidade, NPC que não respondeu,
+  // teleporte que não saiu), fecha diálogos e recomeça do @go 0 depois de uma espera que cresce
+  // (5 s, 10 s... até 60 s), até a rotina fechar o ciclo e voltar ao mapa pelo Warper.
   function routineFail(msg) {
+    const rt = S.rt;
+    if (!rt) return;
+    const t = now();
     const seen = (activeBuffs() || []).join(', ') || 'nenhum';
-    stop();
-    const rt0 = S.lastRoutineStart || 0;
-    status(`rotina da cidade falhou: ${msg} (buffs vistos: ${seen}; clique: ${S.lastAttackInfo || 'nenhum'}; ` +
-      `contato com NPC enviado: ${sentSince(0x0090, rt0) ? 'sim' : 'não'})`);
+    rt.fails = (rt.fails || 0) + 1;
+    const wait = Math.min(5000 * rt.fails, 60000);
+    const b = npcBoxButton(); if (b) b.click();
+    closeStorageWindow();
+    status(`rotina da cidade falhou: ${msg}. Tentando de novo em ${Math.round(wait / 1000)}s (tentativa ${rt.fails + 1}) ` +
+      `(buffs vistos: ${seen}; contato com NPC enviado: ${sentSince(0x0090, S.lastRoutineStart || 0) ? 'sim' : 'não'})`);
+    rt.phase = 'go'; rt.phaseSince = t; rt.sent = 0; rt.tries = 0; rt.retries = 0; rt.clicks = 0; rt.lastClick = 0;
+    rt.sub = null; rt.gone = 0; rt.lastOk = 0; rt.pauseUntil = t + wait;
   }
 
   // refaz o @go 0 e tenta o curandeiro de novo (o que funciona na mão); só desiste depois de 2 refações
@@ -676,6 +685,7 @@
   async function routineStep(t) {
     const rt = S.rt;
     if (rt.busy) return;
+    if (rt.pauseUntil && t < rt.pauseUntil) return; // espera entre tentativas
     rt.busy = true;
     try {
       const inPhase = t - rt.phaseSince;
@@ -1413,7 +1423,7 @@
     root.getElementById('fmc').onclick = () => { CONFIG.farmMap = ''; fm.value = ''; saveSettings(); };
     const upd = () => {
       if (!root || !root.getElementById('fmi')) return;
-      info.textContent = `Mapa atual: ${mapInfo.name || 'desconhecido'}. ` + (CONFIG.farmMap
+      info.textContent = `Mapa atual: ${mapInfo.name || 'desconhecido'} (${mapInfo.msgs || 0} pacotes lidos). ` + (CONFIG.farmMap
         ? 'Se o personagem sair do mapa de farm, o bot volta pela cidade e pelo Warper.'
         : 'Vazio = não confere o mapa.');
     };
