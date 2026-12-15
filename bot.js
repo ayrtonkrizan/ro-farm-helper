@@ -56,6 +56,7 @@
   const S = {
     list: null,            // array de entidades do roBrowser
     selectedJobs: new Map(), // job -> { job, name, img }
+    fleeJobs: new Map(),     // monstros dos quais o bot foge (MVPs): job -> { job, name, img }
     running: false,
     target: null,
     targetSince: 0,
@@ -109,6 +110,9 @@
   if (typeof settings.enchantElement === 'string' && settings.enchantElement) CONFIG.enchantElement = settings.enchantElement;
   if (typeof settings.townEnchanter === 'string' && settings.townEnchanter) CONFIG.townEnchanter = settings.townEnchanter;
   if (settings.whenIdle === 'walk' || settings.whenIdle === 'stay') CONFIG.whenIdle = settings.whenIdle;
+  if (Array.isArray(settings.fleeList)) {
+    for (const t of settings.fleeList) if (t && Number.isFinite(t.job)) S.fleeJobs.set(t.job, t);
+  }
   if (Array.isArray(settings.targets)) {
     for (const t of settings.targets) if (t && Number.isFinite(t.job)) S.selectedJobs.set(t.job, t);
   }
@@ -124,6 +128,7 @@
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
     settings.targets = [...S.selectedJobs.values()];
+    settings.fleeList = [...S.fleeJobs.values()];
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
   }
 
@@ -202,7 +207,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.18.0'; // manter igual ao manifest.json
+  const VERSION = '0.19.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -621,6 +626,7 @@
     S.target = null; S.buffMissingSince = 0; S.lastRoutineStart = t;
     if (reason === 'weight') S.lastWeightTrip = t;
     status(reason === 'weight' ? 'peso alto, voltando à cidade para guardar itens'
+      : reason === 'dead' ? 'morreu, usando @go 0 e refazendo o fluxo da cidade'
       : reason === 'lost' ? `fora do mapa de farm (${S.lostWhy}), refazendo o fluxo da cidade`
       : `${CONFIG.townBuff} acabou, voltando à cidade`);
   }
@@ -636,6 +642,44 @@
     else if (CONFIG.townEnabled && (findNpc(CONFIG.townHealer) || findNpc(CONFIG.townWarper))) why = 'na cidade';
     if (!why) return false;
     S.lostAt = t; S.lostWhy = why;
+    return true;
+  }
+
+  // Morreu: o roBrowser abre o menu da morte (botão "voltar ao ponto de save") na janela Escape.
+  function deathButton() {
+    const h = document.getElementById('Escape');
+    if (!h || !h.shadowRoot || h.style.display === 'none') return null;
+    const b = h.shadowRoot.querySelector('.savepoint');
+    return b && b.style.display !== 'none' ? b : null;
+  }
+  const isPlayerDead = () => !!deathButton();
+
+  // Morreu: o @go 0 já resolve (leva à cidade e revive), sem clicar no menu de voltar ao ponto de save.
+  // Começa o fluxo da cidade na hora; se morrer de novo no meio dele, recomeça.
+  function handleDeath(t) {
+    if (!isPlayerDead()) return false;
+    if (S.rt && S.rt.reason === 'dead') return false; // a rotina já está cuidando
+    if (!CONFIG.townKey) { status('morreu, mas a tecla do @go 0 não está configurada'); return false; }
+    startRoutine(t, 'dead');
+    return false; // o tick segue e roda o primeiro passo da rotina
+  }
+
+  // Monstro da lista de fuga (MVP) na tela: para de atacar e usa a asa de mosca. Se ele continuar na
+  // tela depois do teleporte, usa a asa de novo (com 4 s de intervalo).
+  function checkFlee(t) {
+    if (!S.fleeJobs.size) return false;
+    const boss = (S.list || []).find((e) => isMob(e) && S.fleeJobs.has(e.job) && !isDead(e));
+    if (!boss) return false;
+    S.target = null;
+    if (!CONFIG.wingKey) { status(`${entName(boss)} na tela, mas a tecla da asa de mosca não está configurada`); return false; }
+    // A asa de mosca é instantânea: assim que o servidor confirma o teleporte (pacote do mapa) já dá para
+    // tentar de novo (0,4 s); sem confirmação, tenta de novo depois de 1,2 s.
+    const since = t - (S.fleeLastWing || 0);
+    if (since < 400 || (since < 1200 && mapInfo.at === S.fleeMapAt)) return true;
+    S.fleeLastWing = t; S.fleeMapAt = mapInfo.at;
+    pressKey(CONFIG.wingKey);
+    S.walkStuck = 0; S.walkLastPos = null; S.walkSince = 0; S.noTargetSince = 0; S.blacklist.clear();
+    status(`${entName(boss)} na tela, fugindo com a asa de mosca`);
     return true;
   }
 
@@ -919,7 +963,7 @@
     const out = [];
     const warps = warpList();
     for (const e of S.list || []) {
-      if (!isMob(e) || !S.selectedJobs.has(e.job) || isDead(e)) continue;
+      if (!isMob(e) || !S.selectedJobs.has(e.job) || S.fleeJobs.has(e.job) || isDead(e)) continue;
       if (warps.some((w) => cellDist(w, e) <= CONFIG.warpAvoidMobCells)) continue; // perto de portal
       const bl = S.blacklist.get(e.GID);
       if (bl && bl > t) continue;
@@ -959,6 +1003,8 @@
   async function tick() {
     if (!S.running) return;
     const t = now();
+    if (handleDeath(t)) return;
+    if (checkFlee(t)) return; // fugir de MVP vem antes de tudo (nem a asa nem o ataque esperam)
     if (S.rt) { await routineStep(t); return; }
     // Não começa a rotina da cidade no meio de um teleporte (asa de mosca): o @go 0 se perderia no
     // carregamento do mapa. Espera a asa/mapa assentarem.
@@ -1225,6 +1271,9 @@
             <div id="body"></div>
             <div class="b"><button class="go" id="add">Adicionar à lista</button><button class="x" id="cancel">Cancelar</button></div>
           </div>
+          <div class="t" style="margin-top:12px">Fugir de (MVP)</div>
+          <div class="l" id="flist"></div>
+          <div class="b"><button class="x" id="fscan">Ver monstros na visão</button><button class="x" id="fclear">Limpar lista</button></div>
         </div>
 
         <div class="pane" data-p="combate">
@@ -1291,7 +1340,10 @@
       if (S.running) { stop(); return; }
       start();
     };
-    root.getElementById('scan').onclick = () => scanAndShow();
+    root.getElementById('scan').onclick = () => scanAndShow('target');
+    root.getElementById('fscan').onclick = () => scanAndShow('flee');
+    root.getElementById('fclear').onclick = () => { S.fleeJobs.clear(); saveSettings(); renderList(); };
+
     root.getElementById('cancel').onclick = () => { scanState = null; root.getElementById('scanbox').hidden = true; };
     root.getElementById('clear').onclick = () => { S.selectedJobs.clear(); saveSettings(); renderList(); if (S.running) stop(); };
     root.getElementById('add').onclick = addPending;
@@ -1354,40 +1406,44 @@
     for (const pn of root.querySelectorAll('.pane')) pn.classList.toggle('on', pn.dataset.p === name);
   }
 
-  function renderList() {
-    const list = root.getElementById('list');
-    if (!S.selectedJobs.size) {
-      list.innerHTML = '<div class="empty">(vazia) clique em "Ver monstros na visão"</div>';
-      return;
-    }
+  function renderJobList(map, list, emptyMsg, onEmpty) {
+    if (!map.size) { list.innerHTML = `<div class="empty">${emptyMsg}</div>`; return; }
     list.replaceChildren();
-    for (const t of S.selectedJobs.values()) {
+    for (const t of map.values()) {
       const row = document.createElement('div'); row.className = 'it';
       row.innerHTML = (t.img ? `<img src="${t.img}">` : '') + '<div class="nm"><span></span><small></small></div><button title="remover">×</button>';
       row.querySelector('span').textContent = t.name;
       row.querySelector('small').textContent = `id ${t.job}`;
       row.querySelector('button').onclick = () => {
-        S.selectedJobs.delete(t.job); saveSettings(); renderList();
-        if (S.running && !S.selectedJobs.size) stop();
+        map.delete(t.job); saveSettings(); renderList();
+        if (onEmpty && !map.size) onEmpty();
       };
       list.appendChild(row);
     }
   }
+  function renderList() {
+    renderJobList(S.selectedJobs, root.getElementById('list'), '(vazia) clique em "Ver monstros na visão"',
+      () => { if (S.running) stop(); });
+    renderJobList(S.fleeJobs, root.getElementById('flist'), '(vazia) monstros daqui o bot não ataca e foge deles', null);
+  }
 
   function addPending() {
     if (!scanState) return;
+    const map = scanState.mode === 'flee' ? S.fleeJobs : S.selectedJobs;
     for (const job of scanState.pending) {
       const g = scanState.groups.get(job);
       if (!g) continue;
-      const old = S.selectedJobs.get(job);
-      S.selectedJobs.set(job, { job, name: g.name, img: scanState.sprites.get(job) || (old && old.img) || null });
+      const old = map.get(job);
+      map.set(job, { job, name: g.name, img: scanState.sprites.get(job) || (old && old.img) || null });
+      if (scanState.mode === 'flee') S.selectedJobs.delete(job); // fugir tem prioridade sobre atacar
     }
     saveSettings();
     renderList();
     scanState = null;
     root.getElementById('scanbox').hidden = true;
-    status(`${S.selectedJobs.size} monstro(s) na lista`);
+    status(`${map.size} monstro(s) na lista ${s_mode_label(map)}`);
   }
+  const s_mode_label = (map) => (map === S.fleeJobs ? 'de fuga' : 'de alvos');
 
   const keyLabel = (k) => {
     if (!k) return '(nenhuma)';
@@ -1675,7 +1731,8 @@
     g.classList.toggle('run', S.running);
   }
 
-  async function scanAndShow() {
+  async function scanAndShow(mode = 'target') {
+    if (mode !== 'flee') mode = 'target';
     ensurePanel();
     selectTab('alvos');
     if (!host.isConnected) (document.body || document.documentElement).appendChild(host);
@@ -1696,14 +1753,15 @@
     }
     body.innerHTML = '<div class="c">capturando sprites…</div>';
     const sprites = await grabSprites(mobs);
-    const state = scanState = { groups, sprites, pending: new Set() };
+    const state = scanState = { groups, sprites, pending: new Set(), mode };
+    const listMap = mode === 'flee' ? S.fleeJobs : S.selectedJobs;
 
     const grid = document.createElement('div'); grid.className = 'g';
     for (const g of groups.values()) {
-      const inList = S.selectedJobs.has(g.job);
+      const inList = listMap.has(g.job);
       const card = document.createElement('div');
       card.className = 'm' + (inList ? ' in' : '');
-      const img = sprites.get(g.job) || (inList && S.selectedJobs.get(g.job).img);
+      const img = sprites.get(g.job) || (inList && listMap.get(g.job).img);
       card.innerHTML = (img ? `<img src="${img}">` : '<div class="ph">sem imagem</div>') +
         `<div class="n"></div><div class="c">id ${g.job} · ${g.ents.length}x${inList ? ' · na lista' : ''}</div>`;
       card.querySelector('.n').textContent = g.name;
@@ -1714,7 +1772,7 @@
       grid.appendChild(card);
     }
     body.replaceChildren(grid);
-    status(S.running ? 'rodando' : 'selecione os monstros e clique em Adicionar à lista');
+    status(S.running ? 'rodando' : mode === 'flee' ? 'selecione os monstros dos quais fugir e clique em Adicionar à lista' : 'selecione os monstros e clique em Adicionar à lista');
   }
 
   // ---------------------------------------------------------------- atalhos
