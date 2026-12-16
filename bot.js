@@ -38,6 +38,8 @@
     storageKeep: [],        // nomes de itens que NÃO vão para o storage
     buyEnabled: false,      // na cidade, compra itens (ex.: flechas) quando o estoque estiver baixo
     buyList: [],            // [{ name, min, qty, npc, npcPos:[x,y] }]: compra qty de name no npc se tiver menos de min
+    buyCheckMin: 2,         // de quantos em quantos minutos confere o estoque enquanto farma
+    buyCooldownMin: 3,      // espera mínima (min) entre duas viagens à cidade por estoque baixo
     buyGoLow: true,         // volta à cidade sozinho se algum item da lista ficar abaixo do mínimo
     invKey: { key: 'e', code: 'KeyE', keyCode: 69, alt: true },       // abre/fecha o inventário (Alt+E)
     enchantEnabled: false,  // encanta a arma antes de ir ao Warper
@@ -145,6 +147,8 @@
   if (Array.isArray(settings.storageKeep)) CONFIG.storageKeep = settings.storageKeep.filter((x) => typeof x === 'string' && x);
   if (typeof settings.buyEnabled === 'boolean') CONFIG.buyEnabled = settings.buyEnabled;
   if (typeof settings.buyGoLow === 'boolean') CONFIG.buyGoLow = settings.buyGoLow;
+  if (Number.isFinite(settings.buyCheckMin)) CONFIG.buyCheckMin = Math.max(1, settings.buyCheckMin);
+  if (Number.isFinite(settings.buyCooldownMin)) CONFIG.buyCooldownMin = Math.max(0, settings.buyCooldownMin);
   if (Array.isArray(settings.buyList)) {
     CONFIG.buyList = settings.buyList
       .filter((b) => b && typeof b.name === 'string' && b.name && typeof b.npc === 'string')
@@ -171,7 +175,7 @@
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.storageEnabled = CONFIG.storageEnabled; settings.storageKey = CONFIG.storageKey;
     settings.farmMap = CONFIG.farmMap; settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
-    settings.buyEnabled = CONFIG.buyEnabled; settings.buyGoLow = CONFIG.buyGoLow; settings.buyList = CONFIG.buyList;
+    settings.buyEnabled = CONFIG.buyEnabled; settings.buyGoLow = CONFIG.buyGoLow; settings.buyCheckMin = CONFIG.buyCheckMin; settings.buyCooldownMin = CONFIG.buyCooldownMin; settings.buyList = CONFIG.buyList;
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
@@ -307,7 +311,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.22.0'; // manter igual ao manifest.json
+  const VERSION = '0.22.1'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -839,6 +843,19 @@
     return 'warper';
   }
 
+  // Fecha o que o último NPC deixou aberto (diálogo, menu comprar/vender, loja, storage, caixa de quantidade)
+  // para o @go 0 e os próximos cliques não ficarem presos. Devolve true se fechou algo.
+  function closeNpcDialogs() {
+    let any = false;
+    const nb = npcBoxButton(); if (nb) { nb.click(); any = true; }
+    const deal = openWindow('WinDeal');
+    if (deal) { const bs = deal.shadowRoot.querySelectorAll('.btn'); if (bs.length) { bs[bs.length - 1].click(); any = true; } }
+    const st = openWindow('NpcStore');
+    if (st) { const c = st.shadowRoot.querySelector('.btn.cancel'); if (c) { c.click(); any = true; } }
+    if (openWindow('Storage')) { closeStorageWindow(); any = true; }
+    return any;
+  }
+
   function routineNext(phase, t) {
     log('rotina:', phase);
     S.rt.phase = phase; S.rt.phaseSince = t; S.rt.clicks = 0; S.rt.lastClick = 0; S.rt.sub = null;
@@ -853,7 +870,11 @@
       const inPhase = t - rt.phaseSince;
       if (rt.phase === 'go') {
         // aperta o atalho do @go 0 e espera o Healer aparecer (mapa novo carregado)
-        if (!rt.sent) { pressKey(CONFIG.townKey); rt.sent = t; return; }
+        if (!rt.sent) {
+          if ((rt.cd = (rt.cd || 0) + 1) <= 8 && closeNpcDialogs()) return; // fecha diálogos abertos e confere de novo no próximo passo
+          rt.cd = 0;
+          pressKey(CONFIG.townKey); rt.sent = t; return;
+        }
         if (findNpc(CONFIG.townHealer) && t - rt.sent > 4000) {
           const nx = rt.resume || 'healer'; rt.resume = null;
           routineNext(nx, t);
@@ -1152,8 +1173,8 @@
   function checkSupplyLow(t) {
     if (!CONFIG.buyEnabled || !CONFIG.buyGoLow || !CONFIG.townKey || !buyShort().length) return false;
     if (S.supplyLow) { S.supplyWhy = S.supplyLow; S.supplyLow = null; S.lastSupplyTrip = t; return true; }
-    if (S.lastSupplyTrip && t - S.lastSupplyTrip < 10 * 60 * 1000) return false; // sem zeny/peso: não fica indo e voltando
-    if (S.supplyCheckAt != null && t - S.supplyCheckAt < 120000) return false;
+    if (S.lastSupplyTrip && t - S.lastSupplyTrip < CONFIG.buyCooldownMin * 60000) return false; // sem zeny/peso: não fica indo e voltando
+    if (S.supplyCheckAt != null && t - S.supplyCheckAt < CONFIG.buyCheckMin * 60000) return false;
     S.supplyCheckAt = t;
     supplyProbe();
     return false;
@@ -1676,6 +1697,8 @@
             <div class="t">Compras na cidade</div>
             <label>Comprar itens na cidade<input type="checkbox" id="be"></label>
             <label>Ir à cidade se ficar abaixo do mínimo<input type="checkbox" id="bg"></label>
+            <label>Conferir o estoque a cada (min)<input type="number" id="bck" min="1" step="1"></label>
+            <label>Espera entre viagens por estoque (min)<input type="number" id="bcd" min="0" step="1"></label>
             <div class="t">Itens a comprar</div>
           </div>
           <div class="l" id="blist"></div>
@@ -1927,6 +1950,10 @@
     const selItem = root.getElementById('bn'), selNpc = root.getElementById('bp');
     be.checked = CONFIG.buyEnabled; bg.checked = CONFIG.buyGoLow;
     be.addEventListener('change', () => { CONFIG.buyEnabled = be.checked; saveSettings(); });
+    const bck = root.getElementById('bck'), bcd = root.getElementById('bcd');
+    bck.value = CONFIG.buyCheckMin; bcd.value = CONFIG.buyCooldownMin;
+    bck.addEventListener('change', () => { const v = Math.max(1, parseInt(bck.value, 10) || 2); bck.value = v; CONFIG.buyCheckMin = v; saveSettings(); });
+    bcd.addEventListener('change', () => { const v = Math.max(0, parseInt(bcd.value, 10)); const w = Number.isFinite(v) ? v : 3; bcd.value = w; CONFIG.buyCooldownMin = w; saveSettings(); });
     bg.addEventListener('change', () => { CONFIG.buyGoLow = bg.checked; saveSettings(); });
     let seenItems = [];   // nomes lidos do inventário
     let seenNpcs = [];    // [{ name, pos }] vistos na tela
