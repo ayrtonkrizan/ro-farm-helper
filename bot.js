@@ -218,7 +218,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.20.0'; // manter igual ao manifest.json
+  const VERSION = '0.20.1'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -721,6 +721,7 @@
       `(buffs vistos: ${seen}; contato com NPC enviado: ${sentSince(0x0090, S.lastRoutineStart || 0) ? 'sim' : 'não'})`);
     rt.phase = 'go'; rt.phaseSince = t; rt.sent = 0; rt.tries = 0; rt.retries = 0; rt.clicks = 0; rt.lastClick = 0;
     rt.sub = null; rt.gone = 0; rt.lastOk = 0; rt.pauseUntil = t + wait;
+    rt.again = false; rt.usedBuffs = false; rt.bt = null; rt.skipB = null;
   }
 
   // refaz o @go 0 e tenta o curandeiro de novo (o que funciona na mão); só desiste depois de 2 refações
@@ -728,21 +729,23 @@
     const rt = S.rt;
     if (++rt.retries > 2) return false;
     log('refazendo @go 0:', why);
+    rt.again = false;
     rt.phase = 'go'; rt.phaseSince = t; rt.sent = 0; rt.tries = 0; rt.clicks = 0; rt.lastClick = 0;
     status(`${why}, refazendo @go 0 (${rt.retries}/2)`);
     return true;
   }
 
-  // ordem da rotina: healer -> storage -> compras -> encantamento -> warper (só as fases ligadas)
+  // ordem da rotina: healer -> storage -> compras -> encantamento -> buffs (e healer de novo se usou) -> warper (só as fases ligadas)
   const phaseOn = {
     storage: () => CONFIG.storageEnabled,
     buy: () => CONFIG.buyEnabled && CONFIG.buyList.length > 0,
     enchant: () => CONFIG.enchantEnabled,
+    buffs: () => S.autoBuffs.some((a) => a.kind === 'buff'),
     warper: () => true,
   };
-  const PHASE_MSG = { storage: 'conferindo o peso', buy: 'conferindo as compras', enchant: 'indo ao encantador', warper: 'indo ao teleportador' };
+  const PHASE_MSG = { storage: 'conferindo o peso', buy: 'conferindo as compras', enchant: 'indo ao encantador', buffs: 'conferindo os buffs', warper: 'indo ao teleportador' };
   function nextPhase(cur) {
-    const order = ['healer', 'storage', 'buy', 'enchant', 'warper'];
+    const order = ['healer', 'storage', 'buy', 'enchant', 'buffs', 'warper'];
     for (const ph of order.slice(order.indexOf(cur) + 1)) if (phaseOn[ph]()) return ph;
     return 'warper';
   }
@@ -784,11 +787,11 @@
       } else if (rt.phase === 'healer') {
         // Só vale o buff depois de ter clicado no curandeiro: na rotina de peso/perdido o buff antigo ainda
         // está ativo e pularia o Healer. Espera o diálogo fechar e 2,5 s do último clique.
-        if (rt.clicks > 0 && t - rt.lastClick > 2500 && !npcBoxButton() && hasBuff(liveBuffNames(t, true))) {
+        if (rt.clicks > 0 && t - rt.lastClick > 2500 && !npcBoxButton() && (rt.again || hasBuff(liveBuffNames(t, true)))) {
           // o Healer faz os drops de equipamento aparecerem no inventário, então o storage vem depois dele
-          const nx = nextPhase('healer');
+          const nx = rt.again ? 'warper' : nextPhase('healer');
           routineNext(nx, t);
-          status('buff recebido, ' + PHASE_MSG[nx]);
+          status((rt.again ? 'curado de novo, ' : 'buff recebido, ') + PHASE_MSG[nx]);
           return;
         }
         const b = npcBoxButton(); if (b) b.click();
@@ -831,9 +834,29 @@
           // depois de escolher: avança textos/confirmações até o diálogo fechar
           const b = npcBoxButton();
           if (b && t - (rt.lastOk || 0) > 1200) { rt.lastOk = t; rt.subSince = t; b.click(); return; }
-          if (!b && t - rt.subSince > 1800) { routineNext('warper', t); status('arma encantada, indo ao teleportador'); return; }
+          if (!b && t - rt.subSince > 1800) { { const nx = nextPhase('enchant'); routineNext(nx, t); status('arma encantada, ' + PHASE_MSG[nx]); return; } }
           if (t - rt.phaseSince > 40000) return routineFail('o encantamento não terminou');
         }
+      } else if (rt.phase === 'buffs') {
+        // confere os buffs de suporte da lista (Suporte); usa os que faltam e, se gastou SP, volta ao Healer
+        const wantB = S.autoBuffs.filter((a) => a.kind === 'buff' && !(rt.skipB && rt.skipB.has(a.name)));
+        const names = liveBuffNames(t);
+        if (!names) { if (inPhase > 6000) wantB.length = 0; else return; }
+        if (inPhase < 1500) return; // deixa os ícones assentarem
+        const missing = wantB.filter((ab) => !names.some((n) => n.toLowerCase().includes(ab.name.toLowerCase())));
+        if (!missing.length) {
+          if (rt.usedBuffs) {
+            rt.again = true; rt.usedBuffs = false;
+            routineNext('healer', t); status('buffs usados, voltando ao curandeiro'); return;
+          }
+          routineNext('warper', t); status(PHASE_MSG.warper); return;
+        }
+        if (t < (rt.buffNext || 0)) return;
+        const ab = missing[0];
+        rt.bt = rt.bt || {}; rt.skipB = rt.skipB || new Set();
+        if ((rt.bt[ab.name] = (rt.bt[ab.name] || 0) + 1) > 3) { rt.skipB.add(ab.name); return; } // não pegou: desiste dele
+        pressKey(ab.key); rt.usedBuffs = true; rt.buffNext = t + 2500;
+        status(`usando ${ab.name} na cidade`);
       } else if (rt.phase === 'warper') {
         const w = findNpc(CONFIG.townWarper);
         if (rt.sub !== 'tele') {
