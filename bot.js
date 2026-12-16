@@ -218,7 +218,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.20.1'; // manter igual ao manifest.json
+  const VERSION = '0.20.2'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -845,11 +845,9 @@
         if (inPhase < 1500) return; // deixa os ícones assentarem
         const missing = wantB.filter((ab) => !names.some((n) => n.toLowerCase().includes(ab.name.toLowerCase())));
         if (!missing.length) {
-          if (rt.usedBuffs) {
-            rt.again = true; rt.usedBuffs = false;
-            routineNext('healer', t); status('buffs usados, voltando ao curandeiro'); return;
-          }
-          routineNext('warper', t); status(PHASE_MSG.warper); return;
+          // sempre volta ao Healer depois dos buffs: ele enche o SP gasto (e garante o buff dele)
+          rt.again = true; rt.usedBuffs = false;
+          routineNext('healer', t); status('buffs conferidos, voltando ao curandeiro para encher o SP'); return;
         }
         if (t < (rt.buffNext || 0)) return;
         const ab = missing[0];
