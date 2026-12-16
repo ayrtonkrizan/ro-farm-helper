@@ -37,7 +37,7 @@
     storageGoPct: 90,       // volta à cidade antes do buff acabar se o peso chegar a N% (0 = desligado)
     storageKeep: [],        // nomes de itens que NÃO vão para o storage
     buyEnabled: false,      // na cidade, compra itens (ex.: flechas) quando o estoque estiver baixo
-    buyList: [],            // [{ name, min, qty, npc }]: compra qty de name no npc se tiver menos de min
+    buyList: [],            // [{ name, min, qty, npc, npcPos:[x,y] }]: compra qty de name no npc se tiver menos de min
     buyGoLow: true,         // volta à cidade sozinho se algum item da lista ficar abaixo do mínimo
     invKey: { key: 'e', code: 'KeyE', keyCode: 69, alt: true },       // abre/fecha o inventário (Alt+E)
     enchantEnabled: false,  // encanta a arma antes de ir ao Warper
@@ -114,7 +114,7 @@
   if (Array.isArray(settings.buyList)) {
     CONFIG.buyList = settings.buyList
       .filter((b) => b && typeof b.name === 'string' && b.name && typeof b.npc === 'string')
-      .map((b) => ({ name: b.name, npc: b.npc, min: Math.max(0, b.min | 0), qty: Math.max(1, b.qty | 0) }));
+      .map((b) => ({ name: b.name, npc: b.npc, npcPos: Array.isArray(b.npcPos) && b.npcPos.length === 2 ? b.npcPos.map((v) => v | 0) : null, min: Math.max(0, b.min | 0), qty: Math.max(1, b.qty | 0) }));
   }
   if (typeof settings.enchantEnabled === 'boolean') CONFIG.enchantEnabled = settings.enchantEnabled;
   if (typeof settings.enchantElement === 'string' && settings.enchantElement) CONFIG.enchantElement = settings.enchantElement;
@@ -218,7 +218,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.20.2'; // manter igual ao manifest.json
+  const VERSION = '0.21.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -721,7 +721,7 @@
       `(buffs vistos: ${seen}; contato com NPC enviado: ${sentSince(0x0090, S.lastRoutineStart || 0) ? 'sim' : 'não'})`);
     rt.phase = 'go'; rt.phaseSince = t; rt.sent = 0; rt.tries = 0; rt.retries = 0; rt.clicks = 0; rt.lastClick = 0;
     rt.sub = null; rt.gone = 0; rt.lastOk = 0; rt.pauseUntil = t + wait;
-    rt.again = false; rt.usedBuffs = false; rt.bt = null; rt.skipB = null;
+    rt.again = false; rt.usedBuffs = false; rt.bt = null; rt.skipB = null; rt.resume = null; rt.walkedBuy = false;
   }
 
   // refaz o @go 0 e tenta o curandeiro de novo (o que funciona na mão); só desiste depois de 2 refações
@@ -766,8 +766,9 @@
         // aperta o atalho do @go 0 e espera o Healer aparecer (mapa novo carregado)
         if (!rt.sent) { pressKey(CONFIG.townKey); rt.sent = t; return; }
         if (findNpc(CONFIG.townHealer) && t - rt.sent > 4000) {
-          routineNext('healer', t);
-          status('indo ao curandeiro');
+          const nx = rt.resume || 'healer'; rt.resume = null;
+          routineNext(nx, t);
+          status(nx === 'healer' ? 'indo ao curandeiro' : PHASE_MSG[nx]);
           return;
         }
         if (t - rt.sent > 15000) {
@@ -783,7 +784,12 @@
         try { await runBuy(rt); } catch (err) { console.error('[ROFarm] compras', err); }
         if (S.rt !== rt) return;
         const nx = nextPhase('buy');
-        routineNext(nx, now()); status(PHASE_MSG[nx]);
+        if (rt.walkedBuy) {
+          // andou até o vendedor, longe do ponto do @go 0: volta pelo @go 0 e segue a rotina de onde parou
+          rt.walkedBuy = false; rt.resume = nx;
+          rt.phase = 'go'; rt.phaseSince = now(); rt.sent = 0; rt.tries = 0; rt.clicks = 0; rt.lastClick = 0; rt.sub = null;
+          status('compras feitas, voltando ao ponto inicial (@go 0)');
+        } else { routineNext(nx, now()); status(PHASE_MSG[nx]); }
       } else if (rt.phase === 'healer') {
         // Só vale o buff depois de ter clicado no curandeiro: na rotina de peso/perdido o buff antigo ainda
         // está ativo e pularia o Healer. Espera o diálogo fechar e 2,5 s do último clique.
@@ -1070,21 +1076,55 @@
     return h ? h.shadowRoot.querySelector('.btn') : null;
   }
 
-  // Clica no NPC até a janela da loja abrir (passa pelo menu comprar/vender e por textos, se houver)
-  async function openShop(rt, npcName) {
-    for (let i = 0; i < 4; i++) {
+  // Anda em direção a uma célula (ou para baixo na tela, se não houver posição/calibração) clicando no chão
+  async function walkToward(cell) {
+    const me = findPlayer(), cv = gameCanvas();
+    if (!me || !cv || !me.position) return false;
+    const cr = cv.getBoundingClientRect();
+    const r = screenRect(me);
+    const fx = r ? (r.x1 + r.x2) / 2 : cr.left + cr.width / 2, fy = r ? r.y2 : cr.top + cr.height / 2;
+    let dx = 0, dy = 1;
+    const cal = cell ? calibrate(me) : null;
+    if (cal) {
+      const [a, b, c, d] = cal.A, cx = cell[0] - me.position[0], cy = cell[1] - me.position[1];
+      dx = a * cx + b * cy; dy = c * cx + d * cy;
+    }
+    const len = Math.hypot(dx, dy) || 1;
+    const k = Math.min(1, (Math.min(cr.width, cr.height) * 0.3) / len);
+    const m = 60;
+    const x = Math.min(cr.right - m, Math.max(cr.left + m, fx + dx * k));
+    const y = Math.min(cr.bottom - m, Math.max(cr.top + m, fy + dy * k));
+    return clickAt(x, y);
+  }
+
+  // Clica no NPC até a janela da loja abrir (passa pelo menu comprar/vender e por textos, se houver).
+  // Se o NPC não está na lista de entidades (longe demais), anda até a posição guardada dele.
+  async function openShop(rt, b) {
+    const npcName = b.npc;
+    const t0 = performance.now();
+    let opens = 0;
+    while (performance.now() - t0 < 60000 && opens < 4) {
       if (S.rt !== rt) return false;
       if (openWindow('NpcStore')) return true;
       const n = findNpc(npcName);
-      if (!n) { status(`NPC "${npcName}" não encontrado`); await sleep(1500); continue; }
+      const me = findPlayer();
+      const far = n && me && n.position && me.position && cellDist(me, n) > 9;
+      if (!n || far) {
+        rt.walkedBuy = true;
+        status(`andando até ${npcName}`);
+        await walkToward(n ? n.position : b.npcPos);
+        await sleep(1800);
+        continue;
+      }
+      opens++;
       status(`abrindo a loja de ${npcName}`);
       await attackNpc(n);
-      const t0 = performance.now();
-      while (performance.now() - t0 < 5000) {
+      const t1 = performance.now();
+      while (performance.now() - t1 < 5000) {
         if (S.rt !== rt) return false;
         if (openWindow('NpcStore')) return true;
         const d = dealBuyButton(); if (d) { d.click(); await sleep(600); continue; }
-        const b = npcBoxButton(); if (b) { b.click(); await sleep(600); continue; }
+        const nb = npcBoxButton(); if (nb) { nb.click(); await sleep(600); continue; }
         await sleep(150);
       }
     }
@@ -1146,7 +1186,7 @@
     for (const b of need) { if (!byNpc.has(b.npc)) byNpc.set(b.npc, []); byNpc.get(b.npc).push(b); }
     for (const [npc, items] of byNpc) {
       if (!alive()) return;
-      if (!(await openShop(rt, npc))) { status(`loja de ${npc} não abriu, seguindo`); await sleep(1500); continue; }
+      if (!(await openShop(rt, items[0]))) { status(`loja de ${npc} não abriu, seguindo`); await sleep(1500); continue; }
       for (const b of items) { if (!alive()) return; await buyOne(rt, b); }
       closeShop();
       await waitFor(() => !openWindow('NpcStore'), 2000);
@@ -1546,11 +1586,13 @@
           </div>
           <div class="l" id="blist"></div>
           <div class="cfg">
-            <label>Item (nome exato)<input id="bn" type="text" placeholder="ex.: Arrow"></label>
+            <label>Item<select id="bn"></select></label>
+            <div class="b" style="margin-top:0"><button class="x" id="bnr">Ver inventário (Alt+E)</button></div>
             <label>Comprar quando tiver menos de<input id="bm" type="number" min="0" step="1" value="200"></label>
             <label>Quantidade a comprar<input id="bq" type="number" min="1" step="1" value="2000"></label>
-            <label>NPC vendedor<input id="bp" type="text" placeholder="ex.: Vendedor de Munições"></label>
-            <div class="b" style="margin-top:0"><button class="go" id="ba">Adicionar</button></div>
+            <label>NPC vendedor<select id="bp"></select></label>
+            <div class="b" style="margin-top:0"><button class="x" id="bpr">Ver NPCs na tela</button><button class="go" id="ba">Adicionar</button></div>
+            <div class="empty" style="margin-top:4px">Para o NPC: vá até perto do vendedor e clique em "Ver NPCs na tela". O bot guarda a posição dele e anda até lá na cidade.</div>
           </div>
         </div>
         </div>
@@ -1766,9 +1808,29 @@
   function setupBuyUI() {
     const list = root.getElementById('blist');
     const be = root.getElementById('be'), bg = root.getElementById('bg');
+    const selItem = root.getElementById('bn'), selNpc = root.getElementById('bp');
     be.checked = CONFIG.buyEnabled; bg.checked = CONFIG.buyGoLow;
     be.addEventListener('change', () => { CONFIG.buyEnabled = be.checked; saveSettings(); });
     bg.addEventListener('change', () => { CONFIG.buyGoLow = bg.checked; saveSettings(); });
+    let seenItems = [];   // nomes lidos do inventário
+    let seenNpcs = [];    // [{ name, pos }] vistos na tela
+    const opt = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; return o; };
+    const fillItems = () => {
+      const prev = selItem.value;
+      const names = [...new Set([...seenItems, ...CONFIG.buyList.map((b) => b.name)])].sort((a, b) => a.localeCompare(b));
+      selItem.replaceChildren(...(names.length ? names.map((n) => opt(n, n)) : [opt('', '(clique em Ver inventário)')]));
+      if (names.includes(prev)) selItem.value = prev;
+    };
+    const fillNpcs = () => {
+      const prev = selNpc.value;
+      const all = new Map();
+      for (const b of CONFIG.buyList) all.set(b.npc, b.npcPos);
+      for (const n of seenNpcs) all.set(n.name, n.pos);
+      const names = [...all.keys()].sort((a, b) => a.localeCompare(b));
+      selNpc.replaceChildren(...(names.length ? names.map((n) => opt(n, n)) : [opt('', '(clique em Ver NPCs na tela)')]));
+      if (names.includes(prev)) selNpc.value = prev;
+      selNpc._pos = all;
+    };
     const render = () => {
       if (!CONFIG.buyList.length) { list.innerHTML = '<div class="empty">(nenhum)</div>'; return; }
       list.replaceChildren();
@@ -1776,21 +1838,41 @@
         const row = document.createElement('div'); row.className = 'it';
         row.innerHTML = '<div class="nm"><span></span><small></small></div><button title="remover">×</button>';
         row.querySelector('span').textContent = b.name;
-        row.querySelector('small').textContent = `comprar ${b.qty} se < ${b.min} · ${b.npc}`;
-        row.querySelector('button').onclick = () => { CONFIG.buyList.splice(i, 1); saveSettings(); render(); };
+        row.querySelector('small').textContent = `comprar ${b.qty} se < ${b.min} · ${b.npc}` + (b.npcPos ? '' : ' · sem posição do NPC');
+        row.querySelector('button').onclick = () => { CONFIG.buyList.splice(i, 1); saveSettings(); render(); fillItems(); fillNpcs(); };
         list.appendChild(row);
       });
     };
-    root.getElementById('ba').onclick = () => {
-      const name = root.getElementById('bn').value.trim(), npc = root.getElementById('bp').value.trim();
-      const min = parseInt(root.getElementById('bm').value, 10), qty = parseInt(root.getElementById('bq').value, 10);
-      if (!name || !npc || !(qty > 0) || !(min >= 0)) { status('compras: preencha item, mínimo, quantidade e NPC'); return; }
-      CONFIG.buyList = CONFIG.buyList.filter((x) => !(norm(x.name) === norm(name) && norm(x.npc) === norm(npc)));
-      CONFIG.buyList.push({ name, npc, min, qty });
-      root.getElementById('bn').value = '';
-      saveSettings(); render();
+    root.getElementById('bnr').onclick = async () => {
+      if (S.running) { status('pare o bot antes de ler o inventário'); return; }
+      status('lendo o inventário…');
+      const r = await readItemLists();
+      if (!r.haveInv) { status('não consegui abrir o inventário (confira o atalho Alt+E)'); return; }
+      seenItems = r.inv; fillItems();
+      status(`${r.inv.length} item(ns) no inventário: escolha o que comprar`);
     };
-    render();
+    root.getElementById('bpr').onclick = () => {
+      const found = new Map();
+      for (const e of S.list || []) {
+        if (isMob(e) || isPC(e) || isWarp(e) || e.remove_tick || !e.position) continue;
+        const name = String(entName(e) || '').trim();
+        if (name && !found.has(name)) found.set(name, [e.position[0] | 0, e.position[1] | 0]);
+      }
+      if (!found.size) { status(S.list ? 'nenhum NPC na tela' : 'ainda não li a tela (use "Ver monstros na visão" uma vez)'); return; }
+      seenNpcs = [...found].map(([name, pos]) => ({ name, pos })); fillNpcs();
+      status(`${found.size} NPC(s) na tela: escolha o vendedor`);
+    };
+    root.getElementById('ba').onclick = () => {
+      const name = selItem.value, npc = selNpc.value;
+      const min = parseInt(root.getElementById('bm').value, 10), qty = parseInt(root.getElementById('bq').value, 10);
+      if (!name || !npc || !(qty > 0) || !(min >= 0)) { status('compras: escolha o item e o NPC e preencha mínimo e quantidade'); return; }
+      const npcPos = (selNpc._pos && selNpc._pos.get(npc)) || null;
+      CONFIG.buyList = CONFIG.buyList.filter((x) => norm(x.name) !== norm(name));
+      CONFIG.buyList.push({ name, npc, npcPos, min, qty });
+      saveSettings(); render();
+      status(`${name}: comprar ${qty} no ${npc} quando tiver menos de ${min}`);
+    };
+    fillItems(); fillNpcs(); render();
   }
 
   function setupAutoBuffUI() {
