@@ -207,7 +207,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.19.0'; // manter igual ao manifest.json
+  const VERSION = '0.19.1'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -751,7 +751,9 @@
         const nx = CONFIG.enchantEnabled ? 'enchant' : 'warper';
         routineNext(nx, now()); status(nx === 'enchant' ? 'indo ao encantador' : 'indo ao teleportador');
       } else if (rt.phase === 'healer') {
-        if (hasBuff(liveBuffNames(t, true))) {
+        // Só vale o buff depois de ter clicado no curandeiro: na rotina de peso/perdido o buff antigo ainda
+        // está ativo e pularia o Healer. Espera o diálogo fechar e 2,5 s do último clique.
+        if (rt.clicks > 0 && t - rt.lastClick > 2500 && !npcBoxButton() && hasBuff(liveBuffNames(t, true))) {
           // o Healer faz os drops de equipamento aparecerem no inventário, então o storage vem depois dele
           const nx = CONFIG.storageEnabled ? 'storage' : CONFIG.enchantEnabled ? 'enchant' : 'warper';
           routineNext(nx, t);
