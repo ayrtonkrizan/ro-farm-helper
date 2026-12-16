@@ -86,9 +86,43 @@
   };
 
   // ------------------------------------------------------------ configurações
-  const SETTINGS_KEY = 'rofarm.settings';
-  let settings = {};
-  try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (_) { settings = {}; }
+  // Perfis: cada personagem pode ter a sua configuração. Ficam todos em localStorage ('rofarm.profiles').
+  // Qual está ativo é guardado por ABA (sessionStorage), então dois personagens em abas diferentes
+  // não trocam o perfil um do outro ao atualizar a página.
+  const SETTINGS_KEY = 'rofarm.settings';      // formato antigo (um perfil só), migrado na primeira vez
+  const PROFILES_KEY = 'rofarm.profiles';
+  const LAST_KEY = 'rofarm.lastProfile';
+  const ACTIVE_KEY = 'rofarm.active';
+  const DEFAULT_PROFILE = 'Padrão';
+  const DEFAULT_CONFIG = JSON.parse(JSON.stringify(CONFIG));
+  const readProfiles = () => {
+    let all = null;
+    try { all = JSON.parse(localStorage.getItem(PROFILES_KEY)); } catch (_) {}
+    if (!all || typeof all !== 'object' || Array.isArray(all)) all = null;
+    if (!all) {
+      let old = {};
+      try { old = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (_) {}
+      all = { [DEFAULT_PROFILE]: old };
+    }
+    if (!Object.keys(all).length) all[DEFAULT_PROFILE] = {};
+    return all;
+  };
+  const writeProfiles = (all) => { try { localStorage.setItem(PROFILES_KEY, JSON.stringify(all)); } catch (_) {} };
+  let profiles = readProfiles();
+  let activeName = null;
+  try { activeName = sessionStorage.getItem(ACTIVE_KEY); } catch (_) {}
+  if (!activeName || !profiles[activeName]) { try { activeName = localStorage.getItem(LAST_KEY); } catch (_) {} }
+  if (!activeName || !profiles[activeName]) activeName = Object.keys(profiles)[0];
+  const rememberActive = () => {
+    try { sessionStorage.setItem(ACTIVE_KEY, activeName); localStorage.setItem(LAST_KEY, activeName); } catch (_) {}
+  };
+  rememberActive();
+  let settings = profiles[activeName];
+
+  // aplica o perfil ativo (volta ao padrão antes, para não sobrar nada do perfil anterior)
+  function applySettings() {
+    Object.assign(CONFIG, JSON.parse(JSON.stringify(DEFAULT_CONFIG)));
+    S.autoBuffs = []; S.selectedJobs.clear(); S.fleeJobs.clear();
   if ('wingKey' in settings) CONFIG.wingKey = settings.wingKey; // null = sem asa
   if (Number.isFinite(settings.walkBeforeWingMs)) CONFIG.walkBeforeWingMs = settings.walkBeforeWingMs;
   if (Number.isFinite(settings.stallMs)) CONFIG.stallMs = settings.stallMs;
@@ -126,6 +160,9 @@
   if (Array.isArray(settings.targets)) {
     for (const t of settings.targets) if (t && Number.isFinite(t.job)) S.selectedJobs.set(t.job, t);
   }
+  }
+  applySettings();
+
   function saveSettings() {
     settings.wingKey = CONFIG.wingKey;
     settings.walkBeforeWingMs = CONFIG.walkBeforeWingMs;
@@ -140,7 +177,59 @@
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
     settings.targets = [...S.selectedJobs.values()];
     settings.fleeList = [...S.fleeJobs.values()];
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
+    // relê antes de gravar: outra aba pode ter mexido em outros perfis
+    const all = readProfiles(); all[activeName] = settings; profiles = all; writeProfiles(all);
+  }
+
+  // troca o perfil ativo: para o bot, grava o atual, carrega o novo e refaz a janela
+  function switchProfile(name) {
+    if (!name || name === activeName) return;
+    stop(); saveSettings();
+    profiles = readProfiles();
+    if (!profiles[name]) return;
+    activeName = name; rememberActive();
+    settings = profiles[name];
+    applySettings();
+    rebuildPanel();
+    status(`perfil "${name}" carregado`);
+  }
+  function rebuildPanel() {
+    const had = !!host;
+    if (host) { host.remove(); host = null; root = null; }
+    if (had) ensurePanel();
+  }
+  function profileSaveAs(name) {
+    name = String(name || '').trim();
+    if (!name) return false;
+    saveSettings();
+    const all = readProfiles();
+    if (all[name]) { status(`já existe um perfil "${name}"`); return false; }
+    all[name] = JSON.parse(JSON.stringify(settings)); writeProfiles(all); profiles = all;
+    switchProfile(name);
+    return true;
+  }
+  function profileRename(name) {
+    name = String(name || '').trim();
+    if (!name || name === activeName) return false;
+    const all = readProfiles();
+    if (all[name]) { status(`já existe um perfil "${name}"`); return false; }
+    saveSettings();
+    const cur = readProfiles();
+    cur[name] = cur[activeName]; delete cur[activeName]; writeProfiles(cur); profiles = cur;
+    activeName = name; rememberActive(); settings = profiles[name];
+    rebuildPanel();
+    return true;
+  }
+  function profileDelete() {
+    const all = readProfiles();
+    if (Object.keys(all).length <= 1) { status('é o único perfil, não dá para excluir'); return false; }
+    delete all[activeName]; writeProfiles(all); profiles = all;
+    const next = Object.keys(all)[0];
+    activeName = null; stop();
+    activeName = next; rememberActive(); settings = profiles[next];
+    applySettings(); rebuildPanel();
+    status(`perfil excluído; carregado "${next}"`);
+    return true;
   }
 
   // ------------------------------------------- pacotes enviados (diagnóstico)
@@ -218,7 +307,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.21.0'; // manter igual ao manifest.json
+  const VERSION = '0.22.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -1453,6 +1542,10 @@
         .p.min h3{margin-bottom:0}
         .p.min .full,.p.min #close{display:none}
         .p.min .s{margin-top:6px}
+        .pn{font-size:11px;font-weight:400;color:#60c0d8;margin-left:4px;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .prof{display:flex;gap:4px;margin-bottom:8px}
+        .prof select{flex:1;min-width:0;padding:4px 6px;border-radius:6px;border:1px solid #555;background:#1b1e25;color:#eee;font:inherit}
+        .prof button{flex:0 0 auto;width:30px;padding:4px 0}
         .tabs{display:flex;gap:2px;border-bottom:1px solid #444;margin-bottom:8px}
         .tabs button{flex:1;padding:6px 2px;border-radius:6px 6px 0 0;background:transparent;color:#9aa;font-size:12px;font-weight:600;border-bottom:2px solid transparent}
         .tabs button.on{color:#fff;background:#262a33;border-bottom-color:#4caf50}
@@ -1496,12 +1589,13 @@
         .upd .how{margin-top:3px;font-size:11px;color:#ddd}
         .ver{color:#777;font-size:10px;margin-top:2px}
       </style>
-      <div class="p"><h3 id="drag">RO Farm<span class="sp"></span><button class="hgo" id="go" title="Começar">▶</button><button id="min" title="minimizar">–</button><button id="close" title="fechar">✕</button></h3>
+      <div class="p"><h3 id="drag">RO Farm<span class="pn" id="pn"></span><span class="sp"></span><button class="hgo" id="go" title="Começar">▶</button><button id="min" title="minimizar">–</button><button id="close" title="fechar">✕</button></h3>
         <div class="upd" id="upd" hidden>
           <div><b>Nova versão <span id="updv"></span></b> disponível (você tem ${VERSION}).</div>
           <div class="how">Atualize a pasta com <b>git pull</b> (ou rode <i>atualizar.sh</i> / <i>atualizar.bat</i>), recarregue a extensão em <i>chrome://extensions</i> e dê F5 no jogo.</div>
         </div>
         <div class="full">
+        <div class="prof"><select id="prof" title="Perfil de configuração"></select><button class="x" id="pnew" title="Salvar como novo perfil (copia a configuração atual)">＋</button><button class="x" id="pren" title="Renomear o perfil">✎</button><button class="x" id="pdel" title="Excluir o perfil">🗑</button></div>
         <nav class="tabs" id="tabs">
           <button data-t="alvos">Alvos</button><button data-t="combate">Combate</button><button data-t="cidade">Cidade</button><button data-t="suporte">Suporte</button><button data-t="storage">Storage</button><button data-t="compras">Compras</button>
         </nav>
@@ -1630,6 +1724,7 @@
     setupAutoBuffUI();
     setupStorageUI();
     setupBuyUI();
+    setupProfileUI();
     setupMapUI();
     setupDrag();
     renderList();
@@ -1803,6 +1898,27 @@
       render();
     };
     render();
+  }
+
+  function setupProfileUI() {
+    const sel = root.getElementById('prof');
+    root.getElementById('pn').textContent = '· ' + activeName;
+    root.getElementById('pn').title = 'Perfil: ' + activeName;
+    const names = Object.keys(readProfiles());
+    sel.replaceChildren(...names.map((n) => { const o = document.createElement('option'); o.value = o.textContent = n; return o; }));
+    sel.value = activeName;
+    sel.addEventListener('change', () => switchProfile(sel.value));
+    root.getElementById('pnew').onclick = () => {
+      const n = prompt('Nome do novo perfil (começa com a configuração do perfil atual):', '');
+      if (n && n.trim()) profileSaveAs(n);
+    };
+    root.getElementById('pren').onclick = () => {
+      const n = prompt(`Novo nome para o perfil "${activeName}":`, activeName);
+      if (n && n.trim()) profileRename(n);
+    };
+    root.getElementById('pdel').onclick = () => {
+      if (confirm(`Excluir o perfil "${activeName}"? Isso não dá para desfazer.`)) profileDelete();
+    };
   }
 
   function setupBuyUI() {
