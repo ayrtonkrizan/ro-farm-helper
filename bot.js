@@ -36,6 +36,9 @@
     storageWeightPct: 50,   // só guarda se o peso estiver acima de N%
     storageGoPct: 90,       // volta à cidade antes do buff acabar se o peso chegar a N% (0 = desligado)
     storageKeep: [],        // nomes de itens que NÃO vão para o storage
+    buyEnabled: false,      // na cidade, compra itens (ex.: flechas) quando o estoque estiver baixo
+    buyList: [],            // [{ name, min, qty, npc }]: compra qty de name no npc se tiver menos de min
+    buyGoLow: true,         // volta à cidade sozinho se algum item da lista ficar abaixo do mínimo
     invKey: { key: 'e', code: 'KeyE', keyCode: 69, alt: true },       // abre/fecha o inventário (Alt+E)
     enchantEnabled: false,  // encanta a arma antes de ir ao Warper
     enchantElement: 'Sagrado', // Terra, Vento, Água, Fogo, Fantasma, Sombrio ou Sagrado
@@ -106,6 +109,13 @@
   if (Number.isFinite(settings.storageWeightPct)) CONFIG.storageWeightPct = settings.storageWeightPct;
   if (Number.isFinite(settings.storageGoPct)) CONFIG.storageGoPct = settings.storageGoPct;
   if (Array.isArray(settings.storageKeep)) CONFIG.storageKeep = settings.storageKeep.filter((x) => typeof x === 'string' && x);
+  if (typeof settings.buyEnabled === 'boolean') CONFIG.buyEnabled = settings.buyEnabled;
+  if (typeof settings.buyGoLow === 'boolean') CONFIG.buyGoLow = settings.buyGoLow;
+  if (Array.isArray(settings.buyList)) {
+    CONFIG.buyList = settings.buyList
+      .filter((b) => b && typeof b.name === 'string' && b.name && typeof b.npc === 'string')
+      .map((b) => ({ name: b.name, npc: b.npc, min: Math.max(0, b.min | 0), qty: Math.max(1, b.qty | 0) }));
+  }
   if (typeof settings.enchantEnabled === 'boolean') CONFIG.enchantEnabled = settings.enchantEnabled;
   if (typeof settings.enchantElement === 'string' && settings.enchantElement) CONFIG.enchantElement = settings.enchantElement;
   if (typeof settings.townEnchanter === 'string' && settings.townEnchanter) CONFIG.townEnchanter = settings.townEnchanter;
@@ -124,6 +134,7 @@
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.storageEnabled = CONFIG.storageEnabled; settings.storageKey = CONFIG.storageKey;
     settings.farmMap = CONFIG.farmMap; settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
+    settings.buyEnabled = CONFIG.buyEnabled; settings.buyGoLow = CONFIG.buyGoLow; settings.buyList = CONFIG.buyList;
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
@@ -207,7 +218,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.19.1'; // manter igual ao manifest.json
+  const VERSION = '0.20.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -626,6 +637,7 @@
     S.target = null; S.buffMissingSince = 0; S.lastRoutineStart = t;
     if (reason === 'weight') S.lastWeightTrip = t;
     status(reason === 'weight' ? 'peso alto, voltando à cidade para guardar itens'
+      : reason === 'supply' ? `estoque baixo (${S.supplyWhy}), voltando à cidade para comprar`
       : reason === 'dead' ? 'morreu, usando @go 0 e refazendo o fluxo da cidade'
       : reason === 'lost' ? `fora do mapa de farm (${S.lostWhy}), refazendo o fluxo da cidade`
       : `${CONFIG.townBuff} acabou, voltando à cidade`);
@@ -721,6 +733,20 @@
     return true;
   }
 
+  // ordem da rotina: healer -> storage -> compras -> encantamento -> warper (só as fases ligadas)
+  const phaseOn = {
+    storage: () => CONFIG.storageEnabled,
+    buy: () => CONFIG.buyEnabled && CONFIG.buyList.length > 0,
+    enchant: () => CONFIG.enchantEnabled,
+    warper: () => true,
+  };
+  const PHASE_MSG = { storage: 'conferindo o peso', buy: 'conferindo as compras', enchant: 'indo ao encantador', warper: 'indo ao teleportador' };
+  function nextPhase(cur) {
+    const order = ['healer', 'storage', 'buy', 'enchant', 'warper'];
+    for (const ph of order.slice(order.indexOf(cur) + 1)) if (phaseOn[ph]()) return ph;
+    return 'warper';
+  }
+
   function routineNext(phase, t) {
     log('rotina:', phase);
     S.rt.phase = phase; S.rt.phaseSince = t; S.rt.clicks = 0; S.rt.lastClick = 0; S.rt.sub = null;
@@ -748,16 +774,21 @@
       } else if (rt.phase === 'storage') {
         try { await runStorage(rt); } catch (err) { console.error('[ROFarm] storage', err); }
         if (S.rt !== rt) return;
-        const nx = CONFIG.enchantEnabled ? 'enchant' : 'warper';
-        routineNext(nx, now()); status(nx === 'enchant' ? 'indo ao encantador' : 'indo ao teleportador');
+        const nx = nextPhase('storage');
+        routineNext(nx, now()); status(PHASE_MSG[nx]);
+      } else if (rt.phase === 'buy') {
+        try { await runBuy(rt); } catch (err) { console.error('[ROFarm] compras', err); }
+        if (S.rt !== rt) return;
+        const nx = nextPhase('buy');
+        routineNext(nx, now()); status(PHASE_MSG[nx]);
       } else if (rt.phase === 'healer') {
         // Só vale o buff depois de ter clicado no curandeiro: na rotina de peso/perdido o buff antigo ainda
         // está ativo e pularia o Healer. Espera o diálogo fechar e 2,5 s do último clique.
         if (rt.clicks > 0 && t - rt.lastClick > 2500 && !npcBoxButton() && hasBuff(liveBuffNames(t, true))) {
           // o Healer faz os drops de equipamento aparecerem no inventário, então o storage vem depois dele
-          const nx = CONFIG.storageEnabled ? 'storage' : CONFIG.enchantEnabled ? 'enchant' : 'warper';
+          const nx = nextPhase('healer');
           routineNext(nx, t);
-          status(nx === 'storage' ? 'buff recebido, conferindo o peso' : nx === 'enchant' ? 'buff recebido, indo ao encantador' : 'buff recebido, indo ao teleportador');
+          status('buff recebido, ' + PHASE_MSG[nx]);
           return;
         }
         const b = npcBoxButton(); if (b) b.click();
@@ -838,7 +869,7 @@
   // janela do roBrowser aberta (o host tem o id do componente)
   // O host de cada janela tem o id do componente COM a versão (InventoryV3, StorageV0...), por isso
   // 'Inventory' e 'Storage' são procurados por padrão e os demais pelo id exato.
-  const WIN_RE = { Inventory: /^Inventory(V\d+)?$/, Storage: /^Storage(V\d+)?$/ };
+  const WIN_RE = { Inventory: /^Inventory(V\d+)?$/, Storage: /^Storage(V\d+)?$/, NpcStore: /^NpcStore(V\d+)?$/, WinDeal: /^WinDeal$/, InputBox: /^InputBox$/i };
   const openWindow = (id) => {
     const ok = (h) => h && h.isConnected && h.style.display !== 'none' && h.shadowRoot;
     if (!WIN_RE[id]) { const h = document.getElementById(id); return ok(h) ? h : null; }
@@ -958,6 +989,155 @@
     await sleep(600);
   }
 
+  // ----------------------------------------------------------------- compras
+  // Conta os itens do inventário por nome (todas as abas): Map nome-normalizado -> quantidade.
+  // null se o inventário não abriu.
+  async function readInvCounts() {
+    await waitFor(() => !S.invBusy, 20000);
+    S.invBusy = true;
+    try {
+      let openedInv = false;
+      if (!openWindow('Inventory')) {
+        pressKey(CONFIG.invKey);
+        openedInv = !!(await waitFor(() => openWindow('Inventory'), 3000));
+      }
+      const inv = openWindow('Inventory');
+      if (!inv) return null;
+      const counts = new Map();
+      for (const tab of ['item', 'equip', 'etc']) {
+        await selectInvTab(inv.shadowRoot, tab);
+        for (const el of invItemEls(inv.shadowRoot)) {
+          const n = norm(await itemName(inv.shadowRoot, el));
+          if (!n) continue;
+          const c = parseInt((el.querySelector('.count') || {}).textContent, 10);
+          counts.set(n, (counts.get(n) || 0) + (Number.isFinite(c) ? c : 1));
+        }
+      }
+      if (openedInv && openWindow('Inventory')) pressKey(CONFIG.invKey);
+      return counts;
+    } finally { S.invBusy = false; }
+  }
+
+  const buyShort = () => CONFIG.buyList.filter((b) => b.name && b.qty > 0);
+
+  // Confere o estoque de tempos em tempos (com o bot farmando) e pede a viagem à cidade se faltar.
+  async function supplyProbe() {
+    if (S.supplyBusy) return;
+    S.supplyBusy = true;
+    try {
+      const counts = await readInvCounts();
+      if (!counts || S.rt) return;
+      const low = buyShort().filter((b) => (counts.get(norm(b.name)) || 0) < b.min);
+      if (low.length) S.supplyLow = low.map((b) => `${b.name}: ${counts.get(norm(b.name)) || 0}/${b.min}`).join(', ');
+    } catch (err) { console.error('[ROFarm] estoque', err); }
+    finally { S.supplyBusy = false; }
+  }
+
+  function checkSupplyLow(t) {
+    if (!CONFIG.buyEnabled || !CONFIG.buyGoLow || !CONFIG.townKey || !buyShort().length) return false;
+    if (S.supplyLow) { S.supplyWhy = S.supplyLow; S.supplyLow = null; S.lastSupplyTrip = t; return true; }
+    if (S.lastSupplyTrip && t - S.lastSupplyTrip < 10 * 60 * 1000) return false; // sem zeny/peso: não fica indo e voltando
+    if (S.supplyCheckAt != null && t - S.supplyCheckAt < 120000) return false;
+    S.supplyCheckAt = t;
+    supplyProbe();
+    return false;
+  }
+
+  // Botão "comprar" do menu comprar/vender que o NPC de loja abre (janela WinDeal)
+  function dealBuyButton() {
+    const h = openWindow('WinDeal');
+    return h ? h.shadowRoot.querySelector('.btn') : null;
+  }
+
+  // Clica no NPC até a janela da loja abrir (passa pelo menu comprar/vender e por textos, se houver)
+  async function openShop(rt, npcName) {
+    for (let i = 0; i < 4; i++) {
+      if (S.rt !== rt) return false;
+      if (openWindow('NpcStore')) return true;
+      const n = findNpc(npcName);
+      if (!n) { status(`NPC "${npcName}" não encontrado`); await sleep(1500); continue; }
+      status(`abrindo a loja de ${npcName}`);
+      await attackNpc(n);
+      const t0 = performance.now();
+      while (performance.now() - t0 < 5000) {
+        if (S.rt !== rt) return false;
+        if (openWindow('NpcStore')) return true;
+        const d = dealBuyButton(); if (d) { d.click(); await sleep(600); continue; }
+        const b = npcBoxButton(); if (b) { b.click(); await sleep(600); continue; }
+        await sleep(150);
+      }
+    }
+    return !!openWindow('NpcStore');
+  }
+
+  function closeShop() {
+    const st = openWindow('NpcStore');
+    const b = st && st.shadowRoot.querySelector('.btn.cancel');
+    if (b) b.click();
+  }
+
+  // Põe o item na lista de compra (arrasta da loja para a janela de baixo, como o mouse faria),
+  // informa a quantidade e confirma. Sem zenys para tudo, tenta metade, e assim por diante.
+  async function buyOne(rt, b) {
+    const st = openWindow('NpcStore');
+    if (!st) return false;
+    const root = st.shadowRoot;
+    const nm = (el) => norm((el.querySelector('.name') || {}).textContent || '');
+    const want = norm(b.name);
+    const rows = [...root.querySelectorAll('.InputWindow .content .item')];
+    const row = rows.find((r) => nm(r) === want) || rows.find((r) => nm(r).includes(want));
+    if (!row) { status(`"${b.name}" não está na loja de ${b.npc}`); await sleep(1800); return false; }
+    const index = row.getAttribute('data-index');
+    const sel = `.OutputWindow .content .item[data-index="${index}"]`;
+    let qty = b.qty, done = false;
+    for (let i = 0; i < 5 && qty >= 1 && S.rt === rt; i++) {
+      const dt = new DataTransfer();
+      dt.setData('Text', JSON.stringify({ type: 'item', from: 'NpcStore', container: 'InputWindow', index }));
+      root.querySelector('.OutputWindow').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: dt }));
+      const box = await waitFor(() => openWindow('InputBox'), 1500);
+      if (box) {
+        const input = box.shadowRoot.querySelector('input');
+        input.value = String(qty);
+        box.shadowRoot.querySelector('ui-button').click();
+      }
+      if (await waitFor(() => root.querySelector(sel), 1200)) { done = true; break; }
+      qty = Math.floor(qty / 2);
+    }
+    if (!done) { status(`não consegui separar "${b.name}" para compra (zenys?)`); await sleep(1800); return false; }
+    status(`comprando ${qty}x ${b.name}`);
+    root.querySelector('.OutputWindow .btn.buy').click();
+    await sleep(1500);
+    return true;
+  }
+
+  // Fase de compras da rotina: confere o inventário e compra o que estiver abaixo do mínimo
+  async function runBuy(rt) {
+    const alive = () => S.rt === rt;
+    const list = buyShort();
+    if (!list.length) return;
+    status('conferindo o estoque de compras');
+    const counts = await readInvCounts();
+    if (!alive()) return;
+    if (!counts) { status('inventário não abriu, pulando as compras'); await sleep(1500); return; }
+    const need = list.filter((b) => (counts.get(norm(b.name)) || 0) < b.min);
+    if (!need.length) { status('estoque ok, nada a comprar'); await sleep(800); return; }
+    const byNpc = new Map();
+    for (const b of need) { if (!byNpc.has(b.npc)) byNpc.set(b.npc, []); byNpc.get(b.npc).push(b); }
+    for (const [npc, items] of byNpc) {
+      if (!alive()) return;
+      if (!(await openShop(rt, npc))) { status(`loja de ${npc} não abriu, seguindo`); await sleep(1500); continue; }
+      for (const b of items) { if (!alive()) return; await buyOne(rt, b); }
+      closeShop();
+      await waitFor(() => !openWindow('NpcStore'), 2000);
+      const nb = npcBoxButton(); if (nb) nb.click();
+      await sleep(600);
+    }
+    if (!alive()) return;
+    const after = await readInvCounts();
+    if (after) status('compras: ' + need.map((b) => `${b.name} ${counts.get(norm(b.name)) || 0}→${after.get(norm(b.name)) || 0}`).join(', '));
+    await sleep(1200);
+  }
+
   // --------------------------------------------------------------- bot loop
   function candidates() {
     const me = findPlayer();
@@ -1015,6 +1195,7 @@
       if (checkBuffLost(t)) { startRoutine(t); return; }
       if (checkWeightHigh(t)) { startRoutine(t, 'weight'); return; }
       if (checkLost(t)) { startRoutine(t, 'lost'); return; }
+      if (checkSupplyLow(t)) { startRoutine(t, 'supply'); return; }
     }
     if (t < S.castUntil) return;
     if (t < S.waitUntil) return;
@@ -1261,7 +1442,7 @@
         </div>
         <div class="full">
         <nav class="tabs" id="tabs">
-          <button data-t="alvos">Alvos</button><button data-t="combate">Combate</button><button data-t="cidade">Cidade</button><button data-t="suporte">Suporte</button><button data-t="storage">Storage</button>
+          <button data-t="alvos">Alvos</button><button data-t="combate">Combate</button><button data-t="cidade">Cidade</button><button data-t="suporte">Suporte</button><button data-t="storage">Storage</button><button data-t="compras">Compras</button>
         </nav>
 
         <div class="pane" data-p="alvos">
@@ -1335,6 +1516,22 @@
             <div class="l" id="sxlist" style="max-height:260px"></div>
           </div>
         </div>
+        <div class="pane" data-p="compras">
+          <div class="cfg">
+            <div class="t">Compras na cidade</div>
+            <label>Comprar itens na cidade<input type="checkbox" id="be"></label>
+            <label>Ir à cidade se ficar abaixo do mínimo<input type="checkbox" id="bg"></label>
+            <div class="t">Itens a comprar</div>
+          </div>
+          <div class="l" id="blist"></div>
+          <div class="cfg">
+            <label>Item (nome exato)<input id="bn" type="text" placeholder="ex.: Arrow"></label>
+            <label>Comprar quando tiver menos de<input id="bm" type="number" min="0" step="1" value="200"></label>
+            <label>Quantidade a comprar<input id="bq" type="number" min="1" step="1" value="2000"></label>
+            <label>NPC vendedor<input id="bp" type="text" placeholder="ex.: Vendedor de Munições"></label>
+            <div class="b" style="margin-top:0"><button class="go" id="ba">Adicionar</button></div>
+          </div>
+        </div>
         </div>
         <div class="s" id="st">parado</div><div class="ver">v${VERSION}</div></div>`;
     root.getElementById('close').onclick = () => { stop(); host.remove(); host = null; };
@@ -1369,6 +1566,7 @@
     setupTownUI();
     setupAutoBuffUI();
     setupStorageUI();
+    setupBuyUI();
     setupMapUI();
     setupDrag();
     renderList();
@@ -1402,7 +1600,7 @@
   // mostra uma aba da janela (alvos, combate, cidade, suporte, storage)
   function selectTab(name) {
     if (!root) return;
-    const valid = ['alvos', 'combate', 'cidade', 'suporte', 'storage'];
+    const valid = ['alvos', 'combate', 'cidade', 'suporte', 'storage', 'compras'];
     if (!valid.includes(name)) name = 'alvos';
     for (const b of root.querySelectorAll('#tabs button')) b.classList.toggle('on', b.dataset.t === name);
     for (const pn of root.querySelectorAll('.pane')) pn.classList.toggle('on', pn.dataset.p === name);
@@ -1540,6 +1738,36 @@
       seen = new Set(r.inv);
       status(`${r.inv.length} item(ns) no inventário: marque os que devem ficar`);
       render();
+    };
+    render();
+  }
+
+  function setupBuyUI() {
+    const list = root.getElementById('blist');
+    const be = root.getElementById('be'), bg = root.getElementById('bg');
+    be.checked = CONFIG.buyEnabled; bg.checked = CONFIG.buyGoLow;
+    be.addEventListener('change', () => { CONFIG.buyEnabled = be.checked; saveSettings(); });
+    bg.addEventListener('change', () => { CONFIG.buyGoLow = bg.checked; saveSettings(); });
+    const render = () => {
+      if (!CONFIG.buyList.length) { list.innerHTML = '<div class="empty">(nenhum)</div>'; return; }
+      list.replaceChildren();
+      CONFIG.buyList.forEach((b, i) => {
+        const row = document.createElement('div'); row.className = 'it';
+        row.innerHTML = '<div class="nm"><span></span><small></small></div><button title="remover">×</button>';
+        row.querySelector('span').textContent = b.name;
+        row.querySelector('small').textContent = `comprar ${b.qty} se < ${b.min} · ${b.npc}`;
+        row.querySelector('button').onclick = () => { CONFIG.buyList.splice(i, 1); saveSettings(); render(); };
+        list.appendChild(row);
+      });
+    };
+    root.getElementById('ba').onclick = () => {
+      const name = root.getElementById('bn').value.trim(), npc = root.getElementById('bp').value.trim();
+      const min = parseInt(root.getElementById('bm').value, 10), qty = parseInt(root.getElementById('bq').value, 10);
+      if (!name || !npc || !(qty > 0) || !(min >= 0)) { status('compras: preencha item, mínimo, quantidade e NPC'); return; }
+      CONFIG.buyList = CONFIG.buyList.filter((x) => !(norm(x.name) === norm(name) && norm(x.npc) === norm(npc)));
+      CONFIG.buyList.push({ name, npc, min, qty });
+      root.getElementById('bn').value = '';
+      saveSettings(); render();
     };
     render();
   }
