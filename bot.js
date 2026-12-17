@@ -30,7 +30,6 @@
     townBuff: 'Blessing',   // nome do buff monitorado (como aparece ao passar o mouse no ícone)
     townKey: { key: '5', code: 'Digit5', keyCode: 53, alt: true }, // atalho do @go 0 (Alt+5)
     townHealer: 'Healer',   // nome do NPC que dá o buff (basta clicar)
-    farmMap: '',            // mapa onde o bot deve ficar; se sair dele, volta pela cidade e pelo Warper ('' = desligado)
     storageEnabled: false,  // na cidade, guarda os itens do inventário no storage
     storageKey: { key: '6', code: 'Digit6', keyCode: 54, alt: true }, // atalho do @storage (Alt+6)
     storageWeightPct: 50,   // só guarda se o peso estiver acima de N%
@@ -38,6 +37,8 @@
     storageKeep: [],        // nomes de itens que NÃO vão para o storage
     buyEnabled: false,      // na cidade, compra itens (ex.: flechas) quando o estoque estiver baixo
     buyList: [],            // [{ name, min, qty, npc, npcPos:[x,y] }]: compra qty de name no npc se tiver menos de min
+    hpTownPct: 0,           // volta à cidade se o HP cair abaixo de N% (0 = desligado)
+    stuckMin: 4,            // sem atacar nada por N minutos = algo travou: refaz a rotina da cidade (0 = desligado)
     buyCheckMin: 2,         // de quantos em quantos minutos confere o estoque enquanto farma
     buyCooldownMin: 3,      // espera mínima (min) entre duas viagens à cidade por estoque baixo
     buyGoLow: true,         // volta à cidade sozinho se algum item da lista ficar abaixo do mínimo
@@ -139,7 +140,6 @@
       .map((x) => ({ kind: x.kind === 'hp' || x.kind === 'sp' ? x.kind : 'buff', name: x.name, key: x.key,
         pct: Number.isFinite(x.pct) ? x.pct : 50, nextTry: 0, tries: 0 }));
   }
-  if (typeof settings.farmMap === 'string') CONFIG.farmMap = settings.farmMap;
   if (typeof settings.storageEnabled === 'boolean') CONFIG.storageEnabled = settings.storageEnabled;
   if ('storageKey' in settings) CONFIG.storageKey = settings.storageKey;
   if (Number.isFinite(settings.storageWeightPct)) CONFIG.storageWeightPct = settings.storageWeightPct;
@@ -147,6 +147,8 @@
   if (Array.isArray(settings.storageKeep)) CONFIG.storageKeep = settings.storageKeep.filter((x) => typeof x === 'string' && x);
   if (typeof settings.buyEnabled === 'boolean') CONFIG.buyEnabled = settings.buyEnabled;
   if (typeof settings.buyGoLow === 'boolean') CONFIG.buyGoLow = settings.buyGoLow;
+  if (Number.isFinite(settings.hpTownPct)) CONFIG.hpTownPct = Math.min(95, Math.max(0, settings.hpTownPct));
+  if (Number.isFinite(settings.stuckMin)) CONFIG.stuckMin = Math.max(0, settings.stuckMin);
   if (Number.isFinite(settings.buyCheckMin)) CONFIG.buyCheckMin = Math.max(1, settings.buyCheckMin);
   if (Number.isFinite(settings.buyCooldownMin)) CONFIG.buyCooldownMin = Math.max(0, settings.buyCooldownMin);
   if (Array.isArray(settings.buyList)) {
@@ -174,8 +176,8 @@
     settings.townEnabled = CONFIG.townEnabled; settings.townBuff = CONFIG.townBuff; settings.townKey = CONFIG.townKey;
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.storageEnabled = CONFIG.storageEnabled; settings.storageKey = CONFIG.storageKey;
-    settings.farmMap = CONFIG.farmMap; settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
-    settings.buyEnabled = CONFIG.buyEnabled; settings.buyGoLow = CONFIG.buyGoLow; settings.buyCheckMin = CONFIG.buyCheckMin; settings.buyCooldownMin = CONFIG.buyCooldownMin; settings.buyList = CONFIG.buyList;
+    settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
+    settings.buyEnabled = CONFIG.buyEnabled; settings.buyGoLow = CONFIG.buyGoLow; settings.buyCheckMin = CONFIG.buyCheckMin; settings.stuckMin = CONFIG.stuckMin; settings.hpTownPct = CONFIG.hpTownPct; settings.buyCooldownMin = CONFIG.buyCooldownMin; settings.buyList = CONFIG.buyList;
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
@@ -311,7 +313,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.22.1'; // manter igual ao manifest.json
+  const VERSION = '0.23.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -614,11 +616,16 @@
   // o nome do ícone pode ter espaços/linhas extras: compara por "contém", sem diferenciar maiúsculas
   const hasBuff = (buffs) => !!buffs && buffs.some((n) => n.toLowerCase().includes(String(CONFIG.townBuff).toLowerCase()));
 
+  // Os ícones só somem/recarregam ao TROCAR de mapa. A asa de mosca teleporta dentro do mesmo mapa, então não
+  // vale como carência (antes, com asas seguidas, o bot nunca chegava a conferir o buff). Sem leitura de
+  // pacotes de mapa, cai na carência antiga (depois da asa).
+  const iconGrace = (t) => (mapInfo.msgs ? t - mapInfo.at < CONFIG.buffGraceMs : t < S.waitUntil + CONFIG.buffGraceMs);
+
   function checkBuffLost(t) {
     if (!CONFIG.townEnabled || !CONFIG.townBuff || !CONFIG.townKey) return false;
     const els = buffElements();
     if (!els) return false;
-    if (t < S.waitUntil + CONFIG.buffGraceMs) { S.buffMissingSince = 0; S.buffHadTime = false; return false; }
+    if (iconGrace(t)) { S.buffMissingSince = 0; S.buffHadTime = false; return false; }
     const mine = els.find((x) => x.name.toLowerCase().includes(String(CONFIG.townBuff).toLowerCase()));
     if (mine) {
       S.buffMissingSince = 0;
@@ -682,7 +689,7 @@
 
     if (S.rt) return; // durante a rotina da cidade não reaplica buffs
     const names = liveBuffNames(t);
-    if (!names || t < S.waitUntil + CONFIG.buffGraceMs) return;
+    if (!names || iconGrace(t)) return;
     for (const ab of S.autoBuffs) {
       if (ab.kind !== 'buff') continue;
       if (names.some((n) => n.toLowerCase().includes(ab.name.toLowerCase()))) { ab.tries = 0; continue; }
@@ -730,24 +737,11 @@
     S.target = null; S.buffMissingSince = 0; S.lastRoutineStart = t;
     if (reason === 'weight') S.lastWeightTrip = t;
     status(reason === 'weight' ? 'peso alto, voltando à cidade para guardar itens'
+      : reason === 'hp' ? `HP em ${S.hpWhy}%, voltando à cidade para não morrer`
+      : reason === 'stuck' ? `${CONFIG.stuckMin} min sem atacar nada, refazendo o fluxo da cidade`
       : reason === 'supply' ? `estoque baixo (${S.supplyWhy}), voltando à cidade para comprar`
       : reason === 'dead' ? 'morreu, usando @go 0 e refazendo o fluxo da cidade'
-      : reason === 'lost' ? `fora do mapa de farm (${S.lostWhy}), refazendo o fluxo da cidade`
       : `${CONFIG.townBuff} acabou, voltando à cidade`);
-  }
-
-  // Fora do mapa de farm (asa levou para outro mapa, teleporte etc.): volta pelo @go 0, passa pelo
-  // Healer e usa o Warper, que leva ao último destino. Desiste depois de 3 tentativas em 10 minutos.
-  function checkLost(t) {
-    if (!CONFIG.townKey) return false;
-    if (S.lostAt && t - S.lostAt < 20000) return false; // não insiste mais que a cada 20 s
-    const want = String(CONFIG.farmMap || '').replace(/\.gat$/i, '').trim().toLowerCase();
-    let why = '';
-    if (want && mapInfo.name && mapInfo.name.toLowerCase() !== want) why = `mapa ${mapInfo.name}`;
-    else if (CONFIG.townEnabled && (findNpc(CONFIG.townHealer) || findNpc(CONFIG.townWarper))) why = 'na cidade';
-    if (!why) return false;
-    S.lostAt = t; S.lostWhy = why;
-    return true;
   }
 
   // Morreu: o roBrowser abre o menu da morte (botão "voltar ao ponto de save") na janela Escape.
@@ -759,14 +753,40 @@
   }
   const isPlayerDead = () => !!deathButton();
 
-  // Morreu: o @go 0 já resolve (leva à cidade e revive), sem clicar no menu de voltar ao ponto de save.
-  // Começa o fluxo da cidade na hora; se morrer de novo no meio dele, recomeça.
-  function handleDeath(t) {
-    if (!isPlayerDead()) return false;
-    if (S.rt && S.rt.reason === 'dead') return false; // a rotina já está cuidando
-    if (!CONFIG.townKey) { status('morreu, mas a tecla do @go 0 não está configurada'); return false; }
-    startRoutine(t, 'dead');
-    return false; // o tick segue e roda o primeiro passo da rotina
+  // HP baixo: volta à cidade antes de morrer (o Healer cura). Espera 20 s entre duas viagens por HP.
+  function checkHpLow(t) {
+    if (!CONFIG.hpTownPct) return false;
+    const v = readVitals();
+    if (!v || !(v.hpMax > 0) || !(v.hp > 0)) return false; // sem leitura, ou morto (a morte tem o seu tratamento)
+    const pct = (v.hp * 100) / v.hpMax;
+    if (pct >= CONFIG.hpTownPct) return false;
+    if (S.lastHpTrip && t - S.lastHpTrip < 20000) return false;
+    S.lastHpTrip = t; S.hpWhy = Math.floor(pct);
+    return true;
+  }
+
+  // ÚNICO lugar que decide se o bot deve ir à cidade. Devolve o motivo ('dead', 'hp', 'buff', 'weight',
+  // 'supply', 'stuck') ou null. Quem chama começa a rotina, que larga o que estiver fazendo.
+  function townTrigger(t) {
+    // morreu: vale até no meio da rotina (se já está tratando a morte, não recomeça)
+    if (isPlayerDead()) {
+      if (S.rt && S.rt.reason === 'dead') return null;
+      if (!CONFIG.townKey) { status('morreu, mas a tecla do @go 0 não está configurada'); return null; }
+      return 'dead';
+    }
+    if (S.rt || !CONFIG.townKey) return null;
+    if (checkHpLow(t)) return 'hp';           // urgente: não espera teleporte assentar
+    // Buff e tempo parado valem na hora (são o que destrava o bot, mesmo preso num loop de asa).
+    // (O buff já tem a sua carência própria depois de trocar de mapa, em iconGrace.)
+    if (checkBuffLost(t)) return 'buff';
+    if (checkStuck(t)) return 'stuck';
+    // Peso e estoque não têm pressa: esperam o teleporte da asa assentar, para o @go 0 não se perder.
+    const settling = t < S.castUntil || t < S.waitUntil + 300 || t - mapInfo.at < 3500;
+    if (!settling) {
+      if (checkWeightHigh(t)) return 'weight';
+      if (checkSupplyLow(t)) return 'supply';
+    }
+    return null;
   }
 
   // Monstro da lista de fuga (MVP) na tela: para de atacar e usa a asa de mosca. Se ele continuar na
@@ -987,7 +1007,7 @@
           if (w) { if (t - rt.subSince > 25000) return routineFail('não teleportou'); return; }
           if (!rt.gone) { rt.gone = t; return; }
           if (t - rt.gone > 3000) {
-            S.rt = null; S.waitUntil = t + 2000; S.noTargetSince = 0; S.walkSince = 0;
+            S.rt = null; S.lastProgress = t; S.waitUntil = t + 2000; S.noTargetSince = 0; S.walkSince = 0;
             S.walkStuck = 0; S.walkLastPos = null; S.blacklist.clear();
             status('rodando');
           }
@@ -1353,21 +1373,26 @@
     return t - p.t > (S.hpFeedSeen ? CONFIG.stallMs : CONFIG.targetTimeoutMs);
   }
 
+  // Rede de segurança geral: se o bot ficou STUCKMIN minutos sem pegar nenhum alvo (preso, perdido em outro
+  // mapa, loop de asa, janela aberta...), não importa o motivo: refaz a rotina da cidade, que leva de volta ao mapa.
+  function checkStuck(t) {
+    if (!CONFIG.stuckMin || !CONFIG.townKey || S.rt) return false;
+    if (!S.lastProgress) S.lastProgress = t;
+    if (t - S.lastProgress < CONFIG.stuckMin * 60000) return false;
+    S.lastProgress = t;
+    return true;
+  }
+
   async function tick() {
     if (!S.running) return;
     const t = now();
-    if (handleDeath(t)) return;
-    if (checkFlee(t)) return; // fugir de MVP vem antes de tudo (nem a asa nem o ataque esperam)
+    // 1) condições para voltar à cidade (todas num lugar só); qualquer uma aborta o que estava sendo feito
+    const why = townTrigger(t);
+    if (why) startRoutine(t, why);
+    // 2) rotina da cidade em andamento: é o ciclo principal, nada mais roda enquanto ela não termina
     if (S.rt) { await routineStep(t); return; }
-    // Não começa a rotina da cidade no meio de um teleporte (asa de mosca): o @go 0 se perderia no
-    // carregamento do mapa. Espera a asa/mapa assentarem.
-    const settling = t < S.castUntil || t < S.waitUntil + 1500 || t - mapInfo.at < 3500;
-    if (!settling) {
-      if (checkBuffLost(t)) { startRoutine(t); return; }
-      if (checkWeightHigh(t)) { startRoutine(t, 'weight'); return; }
-      if (checkLost(t)) { startRoutine(t, 'lost'); return; }
-      if (checkSupplyLow(t)) { startRoutine(t, 'supply'); return; }
-    }
+    // 3) fora da cidade: fugir de MVP, atacar, andar
+    if (checkFlee(t)) return;
     if (t < S.castUntil) return;
     if (t < S.waitUntil) return;
 
@@ -1391,6 +1416,7 @@
       const next = candidates()[0];
       if (next) {
         S.target = next; S.targetSince = t; S.lastClick = 0; S.noTargetSince = 0; S.walkSince = 0;
+        S.lastProgress = t;
         status(`atacando ${entName(next)}`);
       }
     }
@@ -1488,7 +1514,7 @@
 
   function start() {
     if (!S.selectedJobs.size) { status('lista vazia: adicione monstros primeiro'); return; }
-    S.running = true; S.target = null; S.noTargetSince = 0; S.walkSince = 0; S.blacklist.clear();
+    S.running = true; S.lastProgress = now(); S.target = null; S.noTargetSince = 0; S.walkSince = 0; S.blacklist.clear();
     clearInterval(S.timer);
     S.timer = setInterval(() => { tick().catch((e) => console.error('[ROFarm]', e)); }, CONFIG.tickMs);
     clearInterval(S.supportTimer);
@@ -1642,10 +1668,6 @@
               <select id="mode"><option value="walk">Andar e usar a asa</option><option value="stay">Ficar parado (esperar nascer)</option></select></label>
             <label id="wkl">Tecla da asa de mosca<input id="wk" readonly></label>
             <label id="wsl">Segundos andando antes da asa<input id="ws" type="number" min="1" max="60" step="0.5"></label>
-            <div class="t">Mapa de farm</div>
-            <label>Mapa<input id="fm" type="text" placeholder="ex.: moc_fild01"></label>
-            <div class="b" style="margin-top:0"><button class="x" id="fmu">Usar mapa atual</button><button class="x" id="fmc">Desligar</button></div>
-            <div class="empty" id="fmi"></div>
             <div class="t">Alvo inalcançável</div>
             <label>Segundos sem tirar HP antes de trocar<input id="tt" type="number" min="1" max="30" step="0.5"></label>
           </div>
@@ -1658,6 +1680,8 @@
             <label>Buff monitorado<select id="tb"></select></label>
             <div class="b" style="margin-top:0"><button class="x" id="tbr">Ver buffs ativos</button></div>
             <label>Tecla do @go 0<input id="tk" readonly></label>
+            <label>Voltar à cidade se o HP ficar abaixo de (%)<input id="thp" type="number" min="0" max="95" step="1" title="0 = desligado"></label>
+            <label>Refazer a rotina se ficar sem atacar por (min)<input id="tst" type="number" min="0" step="1" title="0 = desligado"></label>
             <div class="t">NPCs</div>
             <label>NPC curandeiro<input id="th" type="text"></label>
             <label>NPC teleportador<input id="tw" type="text"></label>
@@ -1748,7 +1772,6 @@
     setupStorageUI();
     setupBuyUI();
     setupProfileUI();
-    setupMapUI();
     setupDrag();
     renderList();
     (document.body || document.documentElement).appendChild(host);
@@ -1847,24 +1870,6 @@
       saveSettings();
       input.blur();
     });
-  }
-
-  function setupMapUI() {
-    const fm = root.getElementById('fm'), info = root.getElementById('fmi');
-    fm.value = CONFIG.farmMap;
-    fm.addEventListener('change', () => { CONFIG.farmMap = fm.value.trim().replace(/\.gat$/i, ''); fm.value = CONFIG.farmMap; saveSettings(); });
-    root.getElementById('fmu').onclick = () => {
-      if (!mapInfo.name) { info.textContent = 'mapa atual ainda desconhecido: ele aparece depois de trocar de mapa ou usar a asa uma vez.'; return; }
-      CONFIG.farmMap = mapInfo.name.replace(/\.gat$/i, ''); fm.value = CONFIG.farmMap; saveSettings();
-    };
-    root.getElementById('fmc').onclick = () => { CONFIG.farmMap = ''; fm.value = ''; saveSettings(); };
-    const upd = () => {
-      if (!root || !root.getElementById('fmi')) return;
-      info.textContent = `Mapa atual: ${mapInfo.name || 'desconhecido'} (${mapInfo.msgs || 0} pacotes lidos). ` + (CONFIG.farmMap
-        ? 'Se o personagem sair do mapa de farm, o bot volta pela cidade e pelo Warper.'
-        : 'Vazio = não confere o mapa.');
-    };
-    upd(); setInterval(upd, 1500);
   }
 
   function setupStorageUI() {
@@ -2096,6 +2101,12 @@
     ee.addEventListener('change', () => { CONFIG.enchantEnabled = ee.checked; saveSettings(); });
     el.addEventListener('change', () => { CONFIG.enchantElement = el.value; saveSettings(); });
     en.addEventListener('change', () => { CONFIG.townEnchanter = en.value.trim() || 'Encantador Elemental'; en.value = CONFIG.townEnchanter; saveSettings(); });
+    const thp = root.getElementById('thp');
+    thp.value = CONFIG.hpTownPct;
+    thp.addEventListener('change', () => { const v = parseInt(thp.value, 10); CONFIG.hpTownPct = Number.isFinite(v) ? Math.min(95, Math.max(0, v)) : 0; thp.value = CONFIG.hpTownPct; saveSettings(); });
+    const tst = root.getElementById('tst');
+    tst.value = CONFIG.stuckMin;
+    tst.addEventListener('change', () => { const v = parseInt(tst.value, 10); CONFIG.stuckMin = Number.isFinite(v) ? Math.max(0, v) : 4; tst.value = CONFIG.stuckMin; saveSettings(); });
     th.value = CONFIG.townHealer; tw.value = CONFIG.townWarper;
     th.addEventListener('change', () => { CONFIG.townHealer = th.value.trim() || 'Healer'; th.value = CONFIG.townHealer; saveSettings(); });
     tw.addEventListener('change', () => { CONFIG.townWarper = tw.value.trim() || 'Warper'; tw.value = CONFIG.townWarper; saveSettings(); });
