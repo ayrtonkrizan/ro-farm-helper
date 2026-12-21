@@ -313,7 +313,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.23.0'; // manter igual ao manifest.json
+  const VERSION = '0.23.1'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -1052,14 +1052,26 @@
   const invItemEls = (root) => [...root.querySelectorAll('.container .content .item')];
 
   // nome do item: passa o mouse por cima e lê a legenda ("Nome: 12 ea")
-  async function itemName(root, el) {
-    el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
-    await sleep(40);
-    const ov = root.querySelector('.overlay');
-    const txt = ov && ov.style.display !== 'none' ? ov.textContent.trim() : '';
-    el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, composed: true }));
-    return txt.replace(/:\s*[\d.,]+\s*(ea|Quantity)?\s*$/i, '').trim();
+  // Devolve { name, n }: n = quantidade que a legenda mostra (ou null se não mostra). Tenta de novo se a
+  // legenda ainda não apareceu (nome vazio) ou se a quantidade dela não bate com a do ícone, sinal de que
+  // é a legenda do item anterior.
+  async function itemInfo(root, el) {
+    const iconN = parseInt((el.querySelector('.count') || {}).textContent, 10);
+    let name = '', n = null;
+    for (let i = 0; i < 4; i++) {
+      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
+      await sleep(40 + i * 40);
+      const ov = root.querySelector('.overlay');
+      const txt = ov && ov.style.display !== 'none' ? ov.textContent.trim() : '';
+      el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, composed: true }));
+      const m = txt.match(/:\s*([\d.,]+)\s*(ea|Quantity)?\s*$/i);
+      name = txt.replace(/:\s*[\d.,]+\s*(ea|Quantity)?\s*$/i, '').trim();
+      n = m ? parseInt(m[1].replace(/[.,]/g, ''), 10) : null;
+      if (name && (n === null || !Number.isFinite(iconN) || n === iconN)) return { name, n, ok: true };
+    }
+    return { name, n, ok: false };
   }
+  const itemName = async (root, el) => (await itemInfo(root, el)).name;
 
   // As abas do inventário trocam no 'mousedown' (um click sozinho não faz nada)
   async function selectInvTab(root, tab) {
@@ -1164,7 +1176,9 @@
       for (const tab of ['item', 'equip', 'etc']) {
         await selectInvTab(inv.shadowRoot, tab);
         for (const el of invItemEls(inv.shadowRoot)) {
-          const n = norm(await itemName(inv.shadowRoot, el));
+          const info = await itemInfo(inv.shadowRoot, el);
+          const n = norm(info.name);
+          if (!info.ok) counts.bad = (counts.bad || 0) + 1; // leitura duvidosa: quem decide compra confere de novo
           if (!n) continue;
           const c = parseInt((el.querySelector('.count') || {}).textContent, 10);
           counts.set(n, (counts.get(n) || 0) + (Number.isFinite(c) ? c : 1));
@@ -1175,6 +1189,17 @@
     } finally { S.invBusy = false; }
   }
 
+  // lê o inventário até uma leitura sem itens duvidosos (no máximo 3 vezes)
+  async function readInvCountsGood() {
+    let c = null;
+    for (let i = 0; i < 3; i++) {
+      c = await readInvCounts();
+      if (!c || !c.bad) return c;
+      await sleep(1200);
+    }
+    return c;
+  }
+
   const buyShort = () => CONFIG.buyList.filter((b) => b.name && b.qty > 0);
 
   // Confere o estoque de tempos em tempos (com o bot farmando) e pede a viagem à cidade se faltar.
@@ -1182,9 +1207,18 @@
     if (S.supplyBusy) return;
     S.supplyBusy = true;
     try {
-      const counts = await readInvCounts();
+      const lowOf = (c) => buyShort().filter((b) => (c.get(norm(b.name)) || 0) < b.min);
+      let counts = await readInvCountsGood();
       if (!counts || S.rt) return;
-      const low = buyShort().filter((b) => (counts.get(norm(b.name)) || 0) < b.min);
+      let low = lowOf(counts);
+      if (!low.length) return;
+      // Só volta se a segunda leitura (alguns segundos depois) confirmar: uma leitura isolada pode errar
+      // um nome de item e fazer parecer que o estoque acabou.
+      await sleep(4000);
+      if (S.rt) return;
+      counts = await readInvCountsGood();
+      if (!counts || counts.bad || S.rt) return;
+      low = lowOf(counts);
       if (low.length) S.supplyLow = low.map((b) => `${b.name}: ${counts.get(norm(b.name)) || 0}/${b.min}`).join(', ');
     } catch (err) { console.error('[ROFarm] estoque', err); }
     finally { S.supplyBusy = false; }
@@ -1307,7 +1341,7 @@
     const list = buyShort();
     if (!list.length) return;
     status('conferindo o estoque de compras');
-    const counts = await readInvCounts();
+    const counts = await readInvCountsGood();
     if (!alive()) return;
     if (!counts) { status('inventário não abriu, pulando as compras'); await sleep(1500); return; }
     const need = list.filter((b) => (counts.get(norm(b.name)) || 0) < b.min);
