@@ -41,6 +41,7 @@
     stuckMin: 4,            // sem atacar nada por N minutos = algo travou: refaz a rotina da cidade (0 = desligado)
     buyCheckMin: 2,         // de quantos em quantos minutos confere o estoque enquanto farma
     buyCooldownMin: 3,      // espera mínima (min) entre duas viagens à cidade por estoque baixo
+    buyFromStorage: true,   // antes de comprar, tira do storage o que faltar para completar a quantidade
     buyGoLow: true,         // volta à cidade sozinho se algum item da lista ficar abaixo do mínimo
     invKey: { key: 'e', code: 'KeyE', keyCode: 69, alt: true },       // abre/fecha o inventário (Alt+E)
     enchantEnabled: false,  // encanta a arma antes de ir ao Warper
@@ -86,6 +87,7 @@
     buffHadTime: false,
     cal: null,             // calibração célula->tela { A:[a,b,c,d], t }
     walkSince: 0,          // quando começou a andar sem alvo (0 = não está andando)
+    unavail: new Set(),    // itens do estoque que não deu para repor (não provocam nova viagem)
   };
 
   // ------------------------------------------------------------ configurações
@@ -146,6 +148,7 @@
   if (Number.isFinite(settings.storageGoPct)) CONFIG.storageGoPct = settings.storageGoPct;
   if (Array.isArray(settings.storageKeep)) CONFIG.storageKeep = settings.storageKeep.filter((x) => typeof x === 'string' && x);
   if (typeof settings.buyEnabled === 'boolean') CONFIG.buyEnabled = settings.buyEnabled;
+  if (typeof settings.buyFromStorage === 'boolean') CONFIG.buyFromStorage = settings.buyFromStorage;
   if (typeof settings.buyGoLow === 'boolean') CONFIG.buyGoLow = settings.buyGoLow;
   if (Number.isFinite(settings.hpTownPct)) CONFIG.hpTownPct = Math.min(95, Math.max(0, settings.hpTownPct));
   if (Number.isFinite(settings.stuckMin)) CONFIG.stuckMin = Math.max(0, settings.stuckMin);
@@ -177,7 +180,7 @@
     settings.autoBuffs = S.autoBuffs.map(({ kind, name, key, pct }) => ({ kind, name, key, pct }));
     settings.storageEnabled = CONFIG.storageEnabled; settings.storageKey = CONFIG.storageKey;
     settings.storageGoPct = CONFIG.storageGoPct; settings.storageWeightPct = CONFIG.storageWeightPct; settings.storageKeep = CONFIG.storageKeep;
-    settings.buyEnabled = CONFIG.buyEnabled; settings.buyGoLow = CONFIG.buyGoLow; settings.buyCheckMin = CONFIG.buyCheckMin; settings.stuckMin = CONFIG.stuckMin; settings.hpTownPct = CONFIG.hpTownPct; settings.buyCooldownMin = CONFIG.buyCooldownMin; settings.buyList = CONFIG.buyList;
+    settings.buyEnabled = CONFIG.buyEnabled; settings.buyGoLow = CONFIG.buyGoLow; settings.buyFromStorage = CONFIG.buyFromStorage; settings.buyCheckMin = CONFIG.buyCheckMin; settings.stuckMin = CONFIG.stuckMin; settings.hpTownPct = CONFIG.hpTownPct; settings.buyCooldownMin = CONFIG.buyCooldownMin; settings.buyList = CONFIG.buyList;
     settings.enchantEnabled = CONFIG.enchantEnabled; settings.enchantElement = CONFIG.enchantElement; settings.townEnchanter = CONFIG.townEnchanter;
     settings.townHealer = CONFIG.townHealer; settings.townWarper = CONFIG.townWarper;
     settings.targetTimeoutMs = CONFIG.targetTimeoutMs; settings.stallMs = CONFIG.stallMs;
@@ -313,7 +316,7 @@
   };
 
   // ---------------------------------------------------------------- helpers
-  const VERSION = '0.23.1'; // manter igual ao manifest.json
+  const VERSION = '0.24.0'; // manter igual ao manifest.json
   const REPO = 'ayrtonkrizan/ro-farm-helper';
   const log = (...a) => CONFIG.debug && console.log('[ROFarm]', ...a);
   const now = () => performance.now();
@@ -850,13 +853,13 @@
 
   // ordem da rotina: healer -> storage -> compras -> encantamento -> buffs (e healer de novo se usou) -> warper (só as fases ligadas)
   const phaseOn = {
-    storage: () => CONFIG.storageEnabled,
+    storage: () => CONFIG.storageEnabled || (CONFIG.buyEnabled && CONFIG.buyFromStorage && buyShort().length > 0),
     buy: () => CONFIG.buyEnabled && CONFIG.buyList.length > 0,
     enchant: () => CONFIG.enchantEnabled,
     buffs: () => S.autoBuffs.some((a) => a.kind === 'buff'),
     warper: () => true,
   };
-  const PHASE_MSG = { storage: 'conferindo o peso', buy: 'conferindo as compras', enchant: 'indo ao encantador', buffs: 'conferindo os buffs', warper: 'indo ao teleportador' };
+  const PHASE_MSG = { storage: 'conferindo o storage', buy: 'conferindo as compras', enchant: 'indo ao encantador', buffs: 'conferindo os buffs', warper: 'indo ao teleportador' };
   function nextPhase(cur) {
     const order = ['healer', 'storage', 'buy', 'enchant', 'buffs', 'warper'];
     for (const ph of order.slice(order.indexOf(cur) + 1)) if (phaseOn[ph]()) return ph;
@@ -1105,15 +1108,63 @@
     return { inv: [...names], haveInv: !!inv };
   }
 
+  // Com o storage e o inventário abertos: completa cada item da lista até a quantidade configurada, tirando do
+  // storage. Arrasta o item do storage para o inventário (como o mouse faria) e informa a quantidade.
+  async function withdrawSupplies(rt, list) {
+    const counts = await readInvCountsGood();
+    if (!counts || counts.bad) { status('não li o inventário com segurança, sem pegar itens do storage'); await sleep(1200); return; }
+    const want = new Map();
+    for (const b of list) { const n = b.qty - (counts.get(norm(b.name)) || 0); if (n > 0) want.set(norm(b.name), { b, n, got: 0 }); }
+    if (!want.size) return;
+    const st = openWindow('Storage'), inv = openWindow('Inventory');
+    if (!st || !inv) return;
+    const root = st.shadowRoot;
+    const tabs = [...root.querySelectorAll('.tabs button')];
+    for (const tab of tabs.length ? tabs : [null]) {
+      if (S.rt !== rt || ![...want.values()].some((w) => w.n > 0)) break;
+      if (tab) {
+        tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, button: 0, view: window }));
+        await sleep(600); // a troca de aba redesenha a lista
+      }
+      for (const el of [...root.querySelectorAll('.container .content .item')]) {
+        const w = want.get(norm((el.querySelector('.name') || {}).textContent || ''));
+        if (!w || w.n <= 0 || S.rt !== rt) continue;
+        const have = parseInt((el.querySelector('.count') || {}).textContent, 10) || 1;
+        const take = Math.min(w.n, have);
+        status(`pegando do storage: ${take}x ${w.b.name}`);
+        const dt = new DataTransfer();
+        dt.setData('Text', JSON.stringify({ type: 'item', from: 'Storage', data: { index: parseInt(el.getAttribute('data-index'), 10), count: have } }));
+        inv.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: dt }));
+        if (have > 1) {
+          const box = await waitFor(() => openWindow('InputBox'), 1500);
+          if (!box) continue;
+          box.shadowRoot.querySelector('input').value = String(take);
+          box.shadowRoot.querySelector('ui-button').click();
+        }
+        await sleep(700);
+        w.n -= take; w.got += take;
+      }
+    }
+    const got = [...want.values()].filter((w) => w.got).map((w) => `${w.got}x ${w.b.name}`);
+    status(got.length ? `peguei do storage: ${got.join(', ')}` : 'nada da lista no storage');
+    await sleep(800);
+  }
+
   // Abre o storage, guarda tudo que não está na lista de exceções (Alt+clique direito no item é o
   // atalho do próprio roBrowser para mandar a pilha inteira ao storage) e fecha.
   async function runStorage(rt) {
     const alive = () => S.rt === rt;
+    const supplies = CONFIG.buyEnabled ? buyShort() : [];
+    const toPull = CONFIG.buyFromStorage ? supplies : [];
+    let counts = null;
+    if (toPull.length) { counts = await readInvCountsGood(); if (!alive()) return; }
+    const missing = counts ? toPull.filter((b) => (counts.get(norm(b.name)) || 0) < b.min) : [];
     const pct = weightPct();
-    if (pct === null) { status('peso não lido (janela de status fechada?), pulando o storage'); await sleep(1500); return; }
-    if (rt.reason !== 'weight' && pct < CONFIG.storageWeightPct) { status(`peso ${Math.floor(pct)}% (abaixo de ${CONFIG.storageWeightPct}%), sem storage`); await sleep(800); return; }
+    const heavy = CONFIG.storageEnabled && pct !== null && (rt.reason === 'weight' || pct >= CONFIG.storageWeightPct);
+    // Abre o storage se o peso pede OU se falta algum item. Aberto, faz as duas coisas: guarda e pega.
+    if (!heavy && !missing.length) { status('storage: peso e estoque ok, não precisa abrir'); await sleep(800); return; }
 
-    status(`peso ${Math.floor(pct)}%, abrindo o storage`);
+    status(missing.length ? `falta ${missing.map((b) => b.name).join(', ')}, abrindo o storage` : `peso ${Math.floor(pct)}%, abrindo o storage`);
     for (let i = 0; i < 3 && !openWindow('Storage'); i++) {
       pressKey(CONFIG.storageKey);
       await waitFor(() => openWindow('Storage'), 4000);
@@ -1128,8 +1179,9 @@
     }
     const inv = openWindow('Inventory');
     if (!inv) { status('inventário não abriu, seguindo'); }
-    else {
+    else if (CONFIG.storageEnabled) {
       const root = inv.shadowRoot;
+      const protect = supplies.map((b) => norm(b.name)); // itens da lista de estoque nunca são guardados
       const keep = CONFIG.storageKeep.map(norm);
       let moved = 0, kept = 0;
       for (const tab of ['item', 'etc', 'equip']) {
@@ -1141,7 +1193,7 @@
           const el = root.querySelector(sel);
           if (!el) continue;
           const name = await itemName(root, el);
-          if (!name || keep.some((k) => norm(name).includes(k))) { kept++; continue; }
+          if (!name || protect.includes(norm(name)) || keep.some((k) => norm(name).includes(k))) { kept++; continue; }
           status(`guardando: ${name}`);
           el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: true, altKey: true, button: 2, view: window }));
           if (await waitFor(() => !root.querySelector(sel), 1500)) moved++;
@@ -1150,6 +1202,7 @@
       }
       status(`storage: ${moved} item(ns) guardado(s), ${kept} mantido(s)`);
     }
+    if (inv && toPull.length && alive()) await withdrawSupplies(rt, toPull);
 
     // fecha o storage (o servidor só libera os NPCs depois disso) e o inventário, se fomos nós que abrimos
     closeStorageWindow();
@@ -1207,7 +1260,11 @@
     if (S.supplyBusy) return;
     S.supplyBusy = true;
     try {
-      const lowOf = (c) => buyShort().filter((b) => (c.get(norm(b.name)) || 0) < b.min);
+      const lowOf = (c) => buyShort().filter((b) => {
+        const ok = (c.get(norm(b.name)) || 0) >= b.min;
+        if (ok) S.unavail.delete(norm(b.name));
+        return !ok && !S.unavail.has(norm(b.name));
+      });
       let counts = await readInvCountsGood();
       if (!counts || S.rt) return;
       let low = lowOf(counts);
@@ -1344,14 +1401,20 @@
     const counts = await readInvCountsGood();
     if (!alive()) return;
     if (!counts) { status('inventário não abriu, pulando as compras'); await sleep(1500); return; }
-    const need = list.filter((b) => (counts.get(norm(b.name)) || 0) < b.min);
-    if (!need.length) { status('estoque ok, nada a comprar'); await sleep(800); return; }
+    const have = (c, b) => c.get(norm(b.name)) || 0;
+    // o que já não falta deixa de ser "indisponível"
+    for (const b of list) if (have(counts, b) >= b.min) S.unavail.delete(norm(b.name));
+    const short = list.filter((b) => have(counts, b) < b.min);
+    // item sem NPC só vem do storage; se ainda falta, não adianta voltar de novo por ele
+    for (const b of short) if (!b.npc) S.unavail.add(norm(b.name));
+    const need = short.filter((b) => b.npc);
+    if (!need.length) { status(short.length ? `falta ${short.map((b) => b.name).join(', ')} e não há NPC para comprar` : 'estoque ok, nada a comprar'); await sleep(1200); return; }
     const byNpc = new Map();
     for (const b of need) { if (!byNpc.has(b.npc)) byNpc.set(b.npc, []); byNpc.get(b.npc).push(b); }
     for (const [npc, items] of byNpc) {
       if (!alive()) return;
       if (!(await openShop(rt, items[0]))) { status(`loja de ${npc} não abriu, seguindo`); await sleep(1500); continue; }
-      for (const b of items) { if (!alive()) return; await buyOne(rt, b); }
+      for (const b of items) { if (!alive()) return; await buyOne(rt, { ...b, qty: Math.max(1, b.qty - have(counts, b)) }); }
       closeShop();
       await waitFor(() => !openWindow('NpcStore'), 2000);
       const nb = npcBoxButton(); if (nb) nb.click();
@@ -1359,6 +1422,8 @@
     }
     if (!alive()) return;
     const after = await readInvCounts();
+    // ainda abaixo do mínimo (sem zeny, peso, item fora da loja): o bot não volta à cidade só por ele
+    if (after) for (const b of need) if (have(after, b) < b.min) S.unavail.add(norm(b.name));
     if (after) status('compras: ' + need.map((b) => `${b.name} ${counts.get(norm(b.name)) || 0}→${after.get(norm(b.name)) || 0}`).join(', '));
     await sleep(1200);
   }
@@ -1548,7 +1613,7 @@
 
   function start() {
     if (!S.selectedJobs.size) { status('lista vazia: adicione monstros primeiro'); return; }
-    S.running = true; S.lastProgress = now(); S.target = null; S.noTargetSince = 0; S.walkSince = 0; S.blacklist.clear();
+    S.running = true; S.unavail.clear(); S.lastProgress = now(); S.target = null; S.noTargetSince = 0; S.walkSince = 0; S.blacklist.clear();
     clearInterval(S.timer);
     S.timer = setInterval(() => { tick().catch((e) => console.error('[ROFarm]', e)); }, CONFIG.tickMs);
     clearInterval(S.supportTimer);
@@ -1753,7 +1818,8 @@
         <div class="pane" data-p="compras">
           <div class="cfg">
             <div class="t">Compras na cidade</div>
-            <label>Comprar itens na cidade<input type="checkbox" id="be"></label>
+            <label>Repor itens na cidade<input type="checkbox" id="be"></label>
+            <label>Pegar do storage antes de comprar<input type="checkbox" id="bfs"></label>
             <label>Ir à cidade se ficar abaixo do mínimo<input type="checkbox" id="bg"></label>
             <label>Conferir o estoque a cada (min)<input type="number" id="bck" min="1" step="1"></label>
             <label>Espera entre viagens por estoque (min)<input type="number" id="bcd" min="0" step="1"></label>
@@ -1764,8 +1830,8 @@
             <label>Item<select id="bn"></select></label>
             <div class="b" style="margin-top:0"><button class="x" id="bnr">Ver inventário (Alt+E)</button></div>
             <label>Comprar quando tiver menos de<input id="bm" type="number" min="0" step="1" value="200"></label>
-            <label>Quantidade a comprar<input id="bq" type="number" min="1" step="1" value="2000"></label>
-            <label>NPC vendedor<select id="bp"></select></label>
+            <label>Completar até<input id="bq" type="number" min="1" step="1" value="2000"></label>
+            <label>De onde comprar<select id="bp"></select></label>
             <div class="b" style="margin-top:0"><button class="x" id="bpr">Ver NPCs na tela</button><button class="go" id="ba">Adicionar</button></div>
             <div class="empty" style="margin-top:4px">Para o NPC: vá até perto do vendedor e clique em "Ver NPCs na tela". O bot guarda a posição dele e anda até lá na cidade.</div>
           </div>
@@ -1988,6 +2054,9 @@
     const be = root.getElementById('be'), bg = root.getElementById('bg');
     const selItem = root.getElementById('bn'), selNpc = root.getElementById('bp');
     be.checked = CONFIG.buyEnabled; bg.checked = CONFIG.buyGoLow;
+    const bfs = root.getElementById('bfs');
+    bfs.checked = CONFIG.buyFromStorage;
+    bfs.addEventListener('change', () => { CONFIG.buyFromStorage = bfs.checked; saveSettings(); });
     be.addEventListener('change', () => { CONFIG.buyEnabled = be.checked; saveSettings(); });
     const bck = root.getElementById('bck'), bcd = root.getElementById('bcd');
     bck.value = CONFIG.buyCheckMin; bcd.value = CONFIG.buyCooldownMin;
@@ -2006,10 +2075,10 @@
     const fillNpcs = () => {
       const prev = selNpc.value;
       const all = new Map();
-      for (const b of CONFIG.buyList) all.set(b.npc, b.npcPos);
+      for (const b of CONFIG.buyList) if (b.npc) all.set(b.npc, b.npcPos);
       for (const n of seenNpcs) all.set(n.name, n.pos);
       const names = [...all.keys()].sort((a, b) => a.localeCompare(b));
-      selNpc.replaceChildren(...(names.length ? names.map((n) => opt(n, n)) : [opt('', '(clique em Ver NPCs na tela)')]));
+      selNpc.replaceChildren(opt('', '(só do storage)'), ...names.map((n) => opt(n, n)));
       if (names.includes(prev)) selNpc.value = prev;
       selNpc._pos = all;
     };
@@ -2020,7 +2089,7 @@
         const row = document.createElement('div'); row.className = 'it';
         row.innerHTML = '<div class="nm"><span></span><small></small></div><button title="remover">×</button>';
         row.querySelector('span').textContent = b.name;
-        row.querySelector('small').textContent = `comprar ${b.qty} se < ${b.min} · ${b.npc}` + (b.npcPos ? '' : ' · sem posição do NPC');
+        row.querySelector('small').textContent = `completar até ${b.qty} se < ${b.min} · ` + (b.npc ? b.npc + (b.npcPos ? '' : ' · sem posição do NPC') : 'só storage');
         row.querySelector('button').onclick = () => { CONFIG.buyList.splice(i, 1); saveSettings(); render(); fillItems(); fillNpcs(); };
         list.appendChild(row);
       });
@@ -2047,12 +2116,12 @@
     root.getElementById('ba').onclick = () => {
       const name = selItem.value, npc = selNpc.value;
       const min = parseInt(root.getElementById('bm').value, 10), qty = parseInt(root.getElementById('bq').value, 10);
-      if (!name || !npc || !(qty > 0) || !(min >= 0)) { status('compras: escolha o item e o NPC e preencha mínimo e quantidade'); return; }
+      if (!name || !(qty > 0) || !(min >= 0)) { status('compras: escolha o item e preencha mínimo e quantidade'); return; }
       const npcPos = (selNpc._pos && selNpc._pos.get(npc)) || null;
       CONFIG.buyList = CONFIG.buyList.filter((x) => norm(x.name) !== norm(name));
       CONFIG.buyList.push({ name, npc, npcPos, min, qty });
       saveSettings(); render();
-      status(`${name}: comprar ${qty} no ${npc} quando tiver menos de ${min}`);
+      status(`${name}: completar até ${qty} quando tiver menos de ${min} (${npc ? 'storage e ' + npc : 'só storage'})`);
     };
     fillItems(); fillNpcs(); render();
   }
